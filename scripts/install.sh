@@ -29,7 +29,7 @@ install_deps_arch() {
     qt6-base qt6-declarative qt6-webengine \
     kauth \
     wayland \
-    mpv libjpeg-turbo \
+    mpv libva libjpeg-turbo \
     mesa glew freeglut \
     sdl2 lz4 ffmpeg libpulse freetype2 dbus \
     libx11 libxrandr libxinerama libxcursor libxi libxxf86vm
@@ -42,7 +42,8 @@ install_deps_debian() {
     qt6-base-dev qt6-declarative-dev qt6-webengine-dev \
     libkf6auth-dev \
     libwayland-dev wayland-protocols \
-    libmpv-dev libjpeg-turbo8-dev \
+    libmpv-dev libva-dev libavformat-dev libavcodec-dev libavutil-dev \
+    libswscale-dev libswresample-dev libjpeg-turbo8-dev \
     libglew-dev freeglut3-dev \
     libsdl2-dev liblz4-dev libpulse-dev libfreetype-dev libdbus-1-dev \
     libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
@@ -85,8 +86,10 @@ main() {
   cmake --install "$BUILD_DIR"
 
   log "Enabling the user daemon"
+  rm -f "$PREFIX/share/systemd/user/anispaper.service"
   systemctl --user daemon-reload
-  systemctl --user enable --now anispaper.service
+  systemctl --user disable anispaper.service 2>/dev/null || true
+  systemctl --user enable --now app-org.anispaper.ui.service
 
   cat <<EOF
 

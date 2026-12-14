@@ -40,6 +40,7 @@ class RendererManager final : public QObject {
   // are normalized (trimmed, lowercased, 2..128 chars, max 64) here so a
   // one-char typo can never match the whole process table.
   void setGamingBlacklist(const QStringList &patterns);
+  void setPauseOnCover(bool enabled);
   void setPlaybackOptions(int fps, double volume);
   // Fed by the KWin script over D-Bus (see packaging/kwin): the set of outputs
   // whose wallpaper is currently covered by a fullscreen (or maximized, when
@@ -61,6 +62,7 @@ class RendererManager final : public QObject {
     QTimer *restartTimer = nullptr;
     QTimer *startupTimer = nullptr;
     QTimer *stableTimer = nullptr;
+    QTimer *evictTimer = nullptr;
     int crashes = 0;
     int lastBackoffSeconds = 0;
     bool safeMode = false;
@@ -70,6 +72,9 @@ class RendererManager final : public QObject {
     // Tracks whether this output's renderer is currently paused by gaming mode
     // or occlusion, so refreshGamingState only issues real transitions.
     bool occluded = false;
+    // True while a scene child has been intentionally torn down during Gaming
+    // Mode to reclaim GPU VRAM/RAM while the last frame remains frozen in SHM.
+    bool gamingEvicted = false;
     quint64 serial = 0;
     QString lastError;
   };
@@ -95,9 +100,11 @@ class RendererManager final : public QObject {
   static int stableWindowMs();
   static int startupWindowMs(const RendererSpec &spec, bool sceneNativeUnsupported);
   static int scaledDelayMs(int seconds);
+  static int sceneGamingEvictDelayMs();
   static bool steamGameRunning(const QStringList &blacklist,
                                QString *reason = nullptr);
   void refreshGamingState();
+  void evictSceneForGaming(Entry *entry);
   QHash<QString, Entry *> byOutput_;
   QHash<QString, QSet<QString>> outputsByWallpaperId_;
   FrameBridgeManager bridges_;
@@ -106,6 +113,7 @@ class RendererManager final : public QObject {
   QString gamingMode_ = QStringLiteral("auto");
   QStringList gamingBlacklist_;
   bool gamingActive_ = false;
+  bool pauseOnCover_ = true;
   // Outputs the KWin script reports as covered; empty when nothing covers a
   // wallpaper.
   QSet<QString> coveredOutputs_;

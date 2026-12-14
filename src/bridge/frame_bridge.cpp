@@ -180,6 +180,8 @@ bool FrameBridge::publish(const QImage &image, QString *error) {
   // and current readers already reject frameNo == 0 and retain their cached
   // image, so this is ABI-compatible with the provider currently loaded in
   // plasmashell. Publish the next sequence only after the full memcpy.
+  const quint64 wire = loadFrameNo(header_);
+  if (wire > nextFrameNo_) nextFrameNo_ = wire;
   const quint64 next = ++nextFrameNo_;
   storeFrameNo(header_, 0);
   for (int row = 0; row < size_.height(); ++row) {
@@ -254,6 +256,8 @@ SceneTransportPublishResult FrameBridge::publishSceneTransport(
       continue;
     }
     *lastSceneFrame = first;
+    const quint64 wire = loadFrameNo(header_);
+    if (wire > nextFrameNo_) nextFrameNo_ = wire;
     header_->timestampNs = monotonicNs();
     storeFrameNo(header_, ++nextFrameNo_);
     return SceneTransportPublishResult::Published;
@@ -304,6 +308,12 @@ void FrameBridge::close() {
 }
 
 bool FrameBridge::isOpen() const { return header_ != nullptr && fd_ >= 0; }
+
+bool FrameBridge::hasFrame() const { return isOpen() && frameNo() > 0; }
+
+void FrameBridge::syncFrameNo(quint64 seq) {
+  if (seq > nextFrameNo_) nextFrameNo_ = seq;
+}
 
 QString FrameBridge::name() const { return name_; }
 
@@ -380,6 +390,27 @@ SceneTransportPublishResult FrameBridgeManager::publishSceneTransport(
 QImage FrameBridgeManager::snapshot(const QString &output) const {
   const auto it = bridges_.constFind(output);
   return it == bridges_.cend() || !it.value() ? QImage() : it.value()->snapshot();
+}
+
+bool FrameBridgeManager::hasFrame(const QString &output) const {
+  const auto it = bridges_.constFind(output);
+  return it != bridges_.cend() && it.value() && it.value()->hasFrame();
+}
+
+void FrameBridgeManager::syncFrameNo(const QString &output, quint64 seq) {
+  if (FrameBridge *bridge = bridges_.value(output, nullptr)) {
+    bridge->syncFrameNo(seq);
+  }
+}
+
+QString FrameBridgeManager::name(const QString &output) const {
+  const auto it = bridges_.constFind(output);
+  return it != bridges_.cend() && it.value() ? it.value()->name() : QString();
+}
+
+QSize FrameBridgeManager::frameSize(const QString &output) const {
+  const auto it = bridges_.constFind(output);
+  return it != bridges_.cend() && it.value() ? it.value()->frameSize() : QSize();
 }
 
 FrameBridgeManager::~FrameBridgeManager() {

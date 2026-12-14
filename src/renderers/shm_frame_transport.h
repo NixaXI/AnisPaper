@@ -29,7 +29,7 @@ inline quint64 monotonicNsHeader() {
 // JPEG encode + base64 inflate + pipe write + parent decode per frame.
 class ShmFrameTransport {
  public:
-  static constexpr quint32 kBuffers = 3;
+  static constexpr quint32 kBuffers = 2;
 
   // Creates `/anispaper-scene-<pid>` sized for width x height RGBA frames.
   // The "scene" namespace is shared on purpose: daemon boot cleanup and the

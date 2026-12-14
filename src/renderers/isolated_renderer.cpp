@@ -2,6 +2,7 @@
 
 #include "../bridge/frame_protocol.h"
 #include "../common/wayland_monitor.h"
+#include "child_launcher.h"
 #include "wallpaper_properties.h"
 
 #include <QBuffer>
@@ -258,7 +259,15 @@ bool IsolatedRenderer::start(QString *error) {
   const int childHeight = qMax(64, qRound(spec_.height * sceneRenderScale));
   reducedSceneResolution_ = isScene &&
                             (childWidth != spec_.width || childHeight != spec_.height);
-  QString program = QCoreApplication::applicationFilePath();
+  QString program;
+  if (isScene) {
+    program = sceneEnginePath_;
+  } else {
+    program = resolveRendererEngineBinary(spec_.type);
+    if (program.isEmpty()) {
+      program = QCoreApplication::applicationFilePath();
+    }
+  }
   QStringList args{QStringLiteral("--renderer-child"), QStringLiteral("--type"),
                    spec_.type, QStringLiteral("--file"), spec_.file,
                    QStringLiteral("--width"), QString::number(childWidth),
@@ -268,6 +277,18 @@ bool IsolatedRenderer::start(QString *error) {
                    QStringLiteral("--speed"), QString::number(spec_.speed, 'f', 3),
                    QStringLiteral("--loop"), spec_.loop ? QStringLiteral("1")
                                                      : QStringLiteral("0")};
+  if (spec_.type == QStringLiteral("video")) {
+    const QString scaling = spec_.scaleMode == QStringLiteral("fit")
+                                ? QStringLiteral("fit")
+                                : spec_.scaleMode == QStringLiteral("stretch")
+                                      ? QStringLiteral("stretch")
+                                      : QStringLiteral("cover");
+    args << QStringLiteral("--scaling") << scaling;
+    if (!directBridgeName_.isEmpty() && childWidth == directBridgeSize_.width() &&
+        childHeight == directBridgeSize_.height()) {
+      args << QStringLiteral("--bridge-shm") << directBridgeName_;
+    }
+  }
   if (isScene) {
     // The scene child is a separate engine binary (no Qt): it reads the
     // Wallpaper Engine project directory and streams offscreen-rendered
@@ -285,6 +306,11 @@ bool IsolatedRenderer::start(QString *error) {
                        QStringLiteral("--volume"),
                        QString::number(qBound(0, qRound(spec_.volume * 128.0), 128)),
                        QStringLiteral("--scaling"), scaling};
+    if (!directBridgeName_.isEmpty() && !reducedSceneResolution_ &&
+        childWidth == directBridgeSize_.width() &&
+        childHeight == directBridgeSize_.height()) {
+      args << QStringLiteral("--bridge-shm") << directBridgeName_;
+    }
     for (const QString &assignment :
          WallpaperProperties::setPropertyAssignments(spec_.properties)) {
       args << QStringLiteral("--set-property") << assignment;
@@ -463,7 +489,11 @@ void IsolatedRenderer::stop() {
   }
   running_ = false;
   childPid_ = 0;
+  directBridgeActive_ = false;
   closeSceneTransport();
+  frame_ = QImage();
+  input_.clear();
+  input_.squeeze();
 }
 
 void IsolatedRenderer::pause() { sendCommand(QStringLiteral("pause")); }
@@ -478,10 +508,10 @@ void IsolatedRenderer::applyPlayback(int fps, double volume) {
 }
 
 QImage IsolatedRenderer::lastFrame() const {
-  // Native Scene frames are directly copied to the bridge.  Keep previews and
+  // Native Scene/video frames live in the output bridge.  Keep previews and
   // explicit snapshots independent by taking an owned bridge snapshot only on
   // demand, never as part of the per-frame path.
-  if (sceneTransportMap_ && bridgeSnapshot_) {
+  if ((sceneTransportMap_ || directBridgeActive_) && bridgeSnapshot_) {
     return bridgeSnapshot_();
   }
   return frame_;
@@ -491,6 +521,14 @@ void IsolatedRenderer::setSceneTransportCallbacks(SceneTransportSink sink,
                                                    BridgeSnapshot snapshot) {
   sceneTransportSink_ = std::move(sink);
   bridgeSnapshot_ = std::move(snapshot);
+}
+
+void IsolatedRenderer::setDirectBridgeTarget(const QString &shmName,
+                                             const QSize &size,
+                                             DirectBridgeFrameSink onDirectFrame) {
+  directBridgeName_ = shmName;
+  directBridgeSize_ = size;
+  onDirectFrame_ = std::move(onDirectFrame);
 }
 
 QString IsolatedRenderer::rendererName() const { return spec_.type; }
@@ -561,6 +599,10 @@ void IsolatedRenderer::parseLine(const QByteArray &line) {
                         .toString(QStringLiteral("renderer worker failed"));
     return;
   }
+  if (event == QStringLiteral("direct-bridge")) {
+    directBridgeActive_ = true;
+    return;
+  }
   if (event == QStringLiteral("transport")) {
     // Scene child published its binary shm transport; all subsequent "frame"
     // events are tiny notifications and the pixels come from the mapping.
@@ -572,7 +614,15 @@ void IsolatedRenderer::parseLine(const QByteArray &line) {
   }
   const QString jpegPayload = message.value(QStringLiteral("jpeg")).toString();
   bool directPublished = false;
-  if (jpegPayload.isEmpty()) {
+  if (message.value(QStringLiteral("direct")).toBool(false)) {
+    // The child already published pixels straight into /anispaper-<OUTPUT>.
+    directBridgeActive_ = true;
+    directPublished = true;
+    const quint64 seq = static_cast<quint64>(message.value(QStringLiteral("seq")).toDouble(0.0));
+    if (seq > 0 && onDirectFrame_) {
+      onDirectFrame_(seq);
+    }
+  } else if (jpegPayload.isEmpty()) {
     // Native Scene/video/web frames go straight from the validated child slot
     // to the output-specific bridge when the slot already matches spec_.
     if (profilePicture) stageTimer.restart();
@@ -675,22 +725,20 @@ bool IsolatedRenderer::openSceneTransport(const QString &name) {
       header->format == kSceneTransportFormatRgba8888 && header->width != 0 &&
       header->height != 0 && header->buffers != 0 &&
       header->stride >= header->width * 4 && expectedSize <= quint64(mapSize);
-  // frame_ must stay a writable, privately-owned image: every new frame
-  // memcpy's into its bits while downstream consumers may still hold the
-  // previous implicit-shared copy of it.
-  QImage target(static_cast<int>(header->width), static_cast<int>(header->height),
-                QImage::Format_RGBA8888);
+  // Do not eagerly allocate an 8-32 MiB private QImage here: the direct SHM
+  // fast path (publishSceneTransportFrame) copies straight from the child slot
+  // into FrameBridge and never touches frame_.  Verify exact tightly-packed
+  // RGBA8888 stride mathematically and allocate frame_ lazily in
+  // copySceneTransportFrame() only when the non-direct fallback is needed.
   const bool layoutMatch =
-      !target.isNull() &&
-      static_cast<quint32>(target.bytesPerLine()) == header->stride &&
-      static_cast<size_t>(target.sizeInBytes()) ==
-          static_cast<size_t>(header->stride) * header->height;
+      header->width <= 7680 && header->height <= 4320 &&
+      header->stride == header->width * 4U;
   if (!headerValid || !layoutMatch) {
     ::munmap(mapping, mapSize);
     ::close(fd);
     return false;
   }
-  frame_ = target;
+  frame_ = QImage();
   sceneTransportFd_ = fd;
   sceneTransportName_ = name;
   sceneTransportMap_ = mapping;
@@ -750,7 +798,7 @@ SceneTransportPublishResult IsolatedRenderer::publishSceneTransportFrame() {
 
 bool IsolatedRenderer::copySceneTransportFrame() {
   const auto *header = sceneTransportView_.header;
-  if (!header || frame_.isNull()) {
+  if (!header) {
     return false;
   }
   if (std::memcmp(header->magic, kSceneTransportMagic, 4) != 0 ||
@@ -758,6 +806,21 @@ bool IsolatedRenderer::copySceneTransportFrame() {
       header->width != sceneTransportView_.width || header->height != sceneTransportView_.height ||
       header->stride != sceneTransportView_.stride || header->buffers != sceneTransportView_.buffers) {
     return false;
+  }
+  // Allocate the private copy buffer lazily only on the non-direct fallback path.
+  if (frame_.isNull() || frame_.format() != QImage::Format_RGBA8888 ||
+      static_cast<quint32>(frame_.width()) != sceneTransportView_.width ||
+      static_cast<quint32>(frame_.height()) != sceneTransportView_.height ||
+      static_cast<quint32>(frame_.bytesPerLine()) != sceneTransportView_.stride) {
+    QImage target(static_cast<int>(sceneTransportView_.width),
+                  static_cast<int>(sceneTransportView_.height),
+                  QImage::Format_RGBA8888);
+    if (target.isNull() ||
+        static_cast<quint32>(target.bytesPerLine()) != sceneTransportView_.stride ||
+        static_cast<size_t>(target.sizeInBytes()) != sceneTransportView_.slotBytes) {
+      return false;
+    }
+    frame_ = std::move(target);
   }
   const char *slotBase = reinterpret_cast<const char *>(sceneTransportView_.slotData);
   const size_t frameBytes = sceneTransportView_.slotBytes;

@@ -23,6 +23,8 @@
 #include <QWebEngineUrlSchemeHandler>
 #include <QWebEngineView>
 
+#include <malloc.h>
+
 namespace {
 
 class PreviewSchemeHandler : public QWebEngineUrlSchemeHandler {
@@ -119,6 +121,8 @@ void registerPreviewScheme() {
 }  // namespace
 
 int main(int argc, char *argv[]) {
+  ::mallopt(M_ARENA_MAX, 2);
+  ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
   qunsetenv("QTWEBENGINE_REMOTE_DEBUGGING");
   qunsetenv("QTWEBENGINE_REMOTE_DEBUGGING_PORT");
   qputenv("QTWEBENGINE_CHROMIUM_FLAGS",

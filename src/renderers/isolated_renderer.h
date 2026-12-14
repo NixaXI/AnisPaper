@@ -37,7 +37,13 @@ class IsolatedRenderer final : public Renderer {
   using SceneTransportSink = std::function<SceneTransportPublishResult(
       const SceneTransportView &, quint64 *)>;
   using BridgeSnapshot = std::function<QImage()>;
+  using DirectBridgeFrameSink = std::function<void(quint64)>;
   void setSceneTransportCallbacks(SceneTransportSink sink, BridgeSnapshot snapshot);
+  // Optional zero-intermediate-SHM target: when child geometry matches the
+  // output bridge exactly, the child writes directly into /anispaper-<OUTPUT>
+  // instead of allocating a second 16 MiB /anispaper-scene-<pid> buffer.
+  void setDirectBridgeTarget(const QString &shmName, const QSize &size,
+                             DirectBridgeFrameSink onDirectFrame);
 #ifdef ANISPAPER_ISOLATED_RENDERER_TESTING
   bool openSceneTransportForTesting(const QString &name) { return openSceneTransport(name); }
   bool hasSceneTransportForTesting() const {
@@ -71,6 +77,10 @@ class IsolatedRenderer final : public Renderer {
   SceneTransportView sceneTransportView_;
   SceneTransportSink sceneTransportSink_;
   BridgeSnapshot bridgeSnapshot_;
+  QString directBridgeName_;
+  QSize directBridgeSize_;
+  DirectBridgeFrameSink onDirectFrame_;
+  bool directBridgeActive_ = false;
 
   QProcess process_;
   QByteArray input_;

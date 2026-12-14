@@ -213,6 +213,14 @@ QImage FrameImageProvider::readFrame(const QString &output, quint64 expectedFram
     if (payload > region.size - sizeof(FrameHeader)) return {};
     const quint64 before = loadFrameNo(header);
     if (before == 0) return {};
+    if (before == cached.frameNo && !cached.image.isNull() &&
+        !cached.resetPending &&
+        (expectedFrame == 0 || expectedFrame == cached.frameNo)) {
+      // Fast path: sequence unchanged since cached copy — avoid an 8-32 MiB
+      // QImage::copy() that requestImage() would discard anyway.
+      if (actualFrame) *actualFrame = before;
+      return cached.image;
+    }
     if (expectedFrame != 0 && before < expectedFrame) {
       // The old object can remain mapped after shm_unlink.  A producer
       // sequence below the requested one is evidence that this mapping may be

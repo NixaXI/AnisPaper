@@ -333,11 +333,11 @@ def main():
                     "valid scene stop did not release the renderer")
 
             # Multimonitor regression: synthetic connector names deliberately
-            # bypass Plasma mutation while exercising the daemon's exact
-            # by-output renderer and bridge maps. Applying a second wallpaper
-            # must not replace or unlink the first output.
-            target_output = "DP-2"
-            control_output = "HDMI-A-1"
+            # bypass Plasma mutation and never collide with a live desktop's
+            # real /dev/shm/anispaper-DP-* or /dev/shm/anispaper-HDMI-* bridge
+            # while exercising the daemon's exact by-output renderer/bridge maps.
+            target_output = "F4-SYNTH-DP-2"
+            control_output = "F4-SYNTH-HDMI-1"
             control_item = catalog.get("steam:403")
             require(control_item and pathlib.Path(control_item["file"]).is_file(),
                     f"control scene fixture is invalid: {control_item}")
@@ -354,26 +354,26 @@ def main():
                 return current, dp, hdmi
 
             status, dp_entry, hdmi_entry = wait_for(
-                "independent DP-2 and HDMI-A-1 renderers/bridges", both_outputs_active)
+                "independent synthetic dual-output renderers/bridges", both_outputs_active)
             require(dp_entry["wallpaperId"] == "steam:403" and
                     hdmi_entry["wallpaperId"] == "steam:403",
                     f"wallpapers crossed output maps: DP={dp_entry}, HDMI={hdmi_entry}")
             require(dp_entry["bridge"]["active"] is True and
-                    dp_entry["bridge"]["name"] == "/anispaper-DP-2" and
+                    dp_entry["bridge"]["name"] == "/anispaper-F4-SYNTH-DP-2" and
                     hdmi_entry["bridge"]["active"] is True and
-                    hdmi_entry["bridge"]["name"] == "/anispaper-HDMI-A-1",
+                    hdmi_entry["bridge"]["name"] == "/anispaper-F4-SYNTH-HDMI-1",
                     f"independent bridges were not retained: DP={dp_entry}, HDMI={hdmi_entry}")
             require(rpc.call("wallpaper.stop", {"output": target_output})["stopped"] is True,
-                    "DP-2 renderer did not stop")
+                    "synthetic target renderer did not stop")
             remaining = rpc.call("status.get")
             remaining_hdmi = next((entry for entry in remaining["renderers"]
                                    if entry["output"] == control_output), None)
             require(remaining_hdmi and remaining_hdmi["bridge"]["active"] is True and
                     remaining_hdmi["wallpaperId"] == "steam:403",
-                    f"stopping DP-2 removed HDMI-A-1 state: {remaining_hdmi}")
+                    f"stopping target output removed control output state: {remaining_hdmi}")
             require(rpc.call("wallpaper.stop", {"output": control_output})["stopped"] is True,
-                    "HDMI-A-1 renderer did not stop")
-            print("f4_integration: fallback and DP-2/HDMI-A-1 independent renderer/bridge assertions passed")
+                    "synthetic control renderer did not stop")
+            print("f4_integration: fallback and synthetic dual-output renderer/bridge assertions passed")
             return 0
         finally:
             if rpc:

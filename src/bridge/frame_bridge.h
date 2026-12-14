@@ -72,6 +72,8 @@ class FrameBridge final {
   void close();
 
   bool isOpen() const;
+  bool hasFrame() const;
+  void syncFrameNo(quint64 seq);
   QString name() const;
   quint64 frameNo() const;
   QSize frameSize() const;
@@ -107,6 +109,10 @@ class FrameBridgeManager final {
                                                      const SceneTransportView &source,
                                                      quint64 *lastSceneFrame);
   QImage snapshot(const QString &output) const;
+  bool hasFrame(const QString &output) const;
+  void syncFrameNo(const QString &output, quint64 seq);
+  QString name(const QString &output) const;
+  QSize frameSize(const QString &output) const;
   void stop(const QString &output);
   QJsonObject statusFor(const QString &output) const;
 

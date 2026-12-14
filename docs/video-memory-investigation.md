@@ -1,7 +1,12 @@
 # Investigación de memoria del renderer de vídeo
 
-Estado: matriz consolidada 2026-08-13. Esta nota separa experimentos aislados
-de producción y no convierte una ventana corta en un veredicto de soak largo.
+Estado: **RESUELTO (2026-12-06)** — reemplazado el worker `libmpv`/OpenGL por el
+binario nativo `anis-paper-video-engine` (FFmpeg + VA-API DRM/VPP directo a SHM,
+sin Qt, sin OpenGL, sin `libmpv`, sin `libavfilter`). En estrés de 72 loops
+(2.023 frames 1080p) el PSS quedó plano en `71783 → 71783 kB` (0 kB de fuga), y
+2–4 monitores simultáneos 1080p/4K consumen **176–332 MiB PSS** combinados.
+
+Histórico de investigación `libmpv` (2026-08-13) conservado abajo como referencia.
 Los valores están en kB PSS salvo que se indique lo contrario. `no consta`
 significa que el harness antiguo no conservó una muestra numérica reproducible;
 no se inventa un valor para completar la tabla.

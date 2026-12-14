@@ -11,16 +11,35 @@ Updated for v0.2.0. This is the honest list — check here before filing a bug.
   scheduled.
 - **One wallpaper per output, shared across Activities.** Two Activities using
   AnisPaper Frame on the same screen show the same stream. Per-Activity
-  wallpapers + pausing invisible outputs is tracked as issue #4.
+  wallpapers remain tracked as issue #4.
+- **Per-output pause when a monitor is covered (implemented 2026-12-06).**
+  `anis-paperd` automatically loads the KWin 6 Wayland script
+  (`anispaper-fullscreen`) when `pauseOnCover` is enabled (default `true`) and
+  pauses only the monitor(s) covered by a fullscreen, maximized, borderless, or
+  tiled window union (≥94% of usable work area on the active virtual desktop and
+  activity), keeping uncovered monitors animating smoothly.
 - **Gaming Mode is rough.** It pauses both renderers and keeps the last frame,
   but fullscreen edge cases remain. See open issues.
-- **Video memory growth (open).** Long video sessions grow ~tens of MiB/h in
-  the isolated child (points at libmpv/OpenGL retention, not the SHM bridge).
-  No periodic-restart workaround: it would flicker. Details in the dev notes
-  below (P1).
+- **Video memory growth (resolved).** Replaced the `libmpv`/OpenGL video worker
+  with a dedicated zero-Qt, zero-OpenGL native FFmpeg + VA-API VPP binary
+  (`anis-paper-video-engine`) and split `Qt6WebEngine` out of `anis-paperd` into
+  `anis-paper-web-engine`. Long looping video sessions now stay flat (~0 kB
+  growth across 72 loops / 2,023 frames) and 2–4 concurrent 1080p/4K monitors
+  run at ~176–332 MiB combined PSS. Details below (P1).
 - **Some Workshop items fall back to static.** A full sweep of 312 local Scene
   items gave 306 animated, 6 static fallbacks (missing/empty `scene.json`),
   0 crashes. Re-download those items for animation (F9 below).
+- **Scene off-center shift, stretch, and zoom framing (resolved 2026-12-06).**
+  Fixed five framing bugs in the vendored scene engine and `anis-paper-scene-engine`:
+  centered mouse coordinates in offscreen mode (`GLFWMouseInput.cpp`) plus
+  `--disable-parallax` so parallax scenes no longer drift to one corner exposing
+  background bars; fixed `CImage.cpp` checking the `parallax.enabled` `unique_ptr`
+  instead of `->value->getBool()`; replaced truncating integer UV scaling in
+  `WallpaperState.cpp` (`ZoomFillUVs`/`ZoomFitUVs`) with floating-point ratio
+  comparison so non-16:9 scenes never generate negative UVs or horizontal stretch;
+  honored `scene.json` `general.zoom` in `Camera::setOrthogonalProjection` while
+  keeping fullscreen/bloom overlays unzoomed; and fixed `fit` letterboxing plus
+  emitting one real frame before external Gaming Mode pause on startup.
 
 ---
 
@@ -152,7 +171,39 @@ PC debe comprobarse en el próximo login normal.
   tras reinicio del bridge. El copy a `QImage` sigue siendo deliberado para
   evitar frames rasgados.
 
-## P1 — crecimiento de memoria en vídeo libmpv/OpenGL — abierto 2026-08-13
+## P1 — crecimiento de memoria en vídeo libmpv/OpenGL — RESUELTO 2026-12-06
+
+- **Causa raíz resuelta**: el worker de vídeo anterior corría `libmpv` + OpenGL +
+  FBO + 3 PBOs dentro del mismo binario `anis-paperd` enlazado con
+  `Qt6WebEngineCore` (420 librerías compartidas, ~54 threads por hijo y fuga de
+  +33–62 MiB/h llegando a ~1,5 GiB entre RSS+Swap tras ~39 h en un solo monitor).
+- **Sustitución implementada**:
+  - Nuevo binario nativo `anis-paper-video-engine` (`src/video_engine/main.cpp`),
+    sin Qt, sin OpenGL/Mesa GL, sin `libmpv` y sin `libavfilter`. Decodifica por
+    FFmpeg con aceleración VA-API DRM + VPP hardware (`VAEntrypointVideoProc` ->
+    `VA_FOURCC_RGBA` con crop/scale `cover`/`fit`/`stretch`), fallback limpio a
+    software (`libswscale`), audio PulseAudio/PipeWire bajo demanda (`dlopen` sólo
+    si `volume > 0`), pausa real a 0% CPU con `poll()` + `malloc_trim(0)`, y
+    transporte SHM de doble buffer (`kBuffers = 2`).
+  - `Qt6WebEngine` separado de `anis-paperd` hacia `anis-paper-web-engine`
+    (`anis-paperd` pasa de 420 a 83 librerías compartidas).
+  - Daemon y puente optimizados: `frame_` lazy en `IsolatedRenderer` (evita
+    8–32 MiB ociosos por monitor), `FrameBridge::hasFrame()` sin copias en
+    `status.get`, `/proc` scanner filtrando por UID y leyendo `environ` sólo ante
+    evidencia de runtime, `kTransportBuffers = 2` + pausa real de GPU/CPU en
+    `anis-paper-scene-engine`, y `mallopt(M_ARENA_MAX=2, M_MMAP_THRESHOLD=128K)`.
+- **Medición real (RX 6600, Ryzen 7 5700G, Nobara/Plasma 6 Wayland)**:
+  - Estrés sin tope de FPS (72 loops, 2.023 frames 1080p VA-API VPP): PSS
+    `71783 → 71783 → 71783 kB` (**0 kB de crecimiento**).
+  - 2 monitores simultáneos (1080p30 + 4K60 -> 1080p): **176,0 MiB PSS** total
+    (CPU 37% de 1 core; antes 369 MiB a t=13 s y >1,5 GiB por monitor en uso
+    prolongado).
+  - 3 monitores (1080p30 + 4K60 + 4K30): **252,4 MiB PSS** total.
+  - 4 monitores (1080p30 + 4K60 + 4K30 + Portrait 4K): **331,9 MiB PSS** total.
+  - Soak integrado (daemon + 3 monitores de vídeo reales, 30 s): `220,3 → 220,3 MiB`
+    (`+0,06 MiB`, Swap `0,0 MiB`), cierre SIGTERM con 0 SHM residuales.
+
+### Histórico original P1 (2026-08-13)
 
 - **Medición**: el soak posterior de 4 h pasó de 280283 kB a 414558 kB PSS en
   el único `anis-paperd --renderer-child --type video` activo

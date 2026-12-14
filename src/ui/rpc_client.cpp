@@ -687,6 +687,14 @@ void RpcClient::pollStatus() {
       gamingMode_ = mode;
       emit gamingModeChanged();
     }
+    const auto occlusion = object.value("occlusion").toObject();
+    if (occlusion.contains("enabled")) {
+      const bool cover = occlusion.value("enabled").toBool(true);
+      if (pauseOnCover_ != cover) {
+        pauseOnCover_ = cover;
+        emit pauseOnCoverChanged();
+      }
+    }
     const QString line = parts.isEmpty() ? QStringLiteral("sin renderer") : parts.join(QStringLiteral(" · "));
     if (measuredFps_ != line) {
       measuredFps_ = line;
@@ -814,6 +822,16 @@ void RpcClient::setGamingBlacklist(const QStringList &patterns) {
   QJsonArray payload;
   for (const QString &pattern : normalized) payload << pattern;
   send("settings.set", {{"gamingBlacklist", payload}}, [this](const QJsonValue &, const QString &error) {
+    if (!error.isEmpty()) setToast(error);
+  });
+}
+
+void RpcClient::setPauseOnCover(bool enabled) {
+  if (pauseOnCover_ != enabled) {
+    pauseOnCover_ = enabled;
+    emit pauseOnCoverChanged();
+  }
+  send("settings.set", {{"pauseOnCover", enabled}}, [this](const QJsonValue &, const QString &error) {
     if (!error.isEmpty()) setToast(error);
   });
 }
@@ -2015,6 +2033,13 @@ void RpcClient::bootstrap() {
     if (gamingBlacklist_ != blacklist) {
       gamingBlacklist_ = blacklist;
       emit gamingBlacklistChanged();
+    }
+    if (object.contains("pauseOnCover")) {
+      const bool cover = object.value("pauseOnCover").toBool(true);
+      if (pauseOnCover_ != cover) {
+        pauseOnCover_ = cover;
+        emit pauseOnCoverChanged();
+      }
     }
   });
   send("status.get", {}, [this](const QJsonValue &result, const QString &) {

@@ -2,7 +2,6 @@
 
 #include "renderer.h"
 #include "shm_frame_transport.h"
-#include "video_renderer.h"
 #include "web_renderer.h"
 #include "../common/wayland_monitor.h"
 
@@ -111,12 +110,6 @@ class ChildProtocol final : public QObject {
         ::fflush(stderr);
       }
       return;
-    }
-    // Video renderers can land their PBO readback straight in the transport
-    // slot (see VideoRenderer::setFrameTransport); web renderers keep the
-    // publish(QImage) path.
-    if (auto *video = qobject_cast<VideoRenderer *>(renderer_)) {
-      video->setFrameTransport(&transport_);
     }
     publish({{QStringLiteral("event"), QStringLiteral("transport")},
              {QStringLiteral("path"), transport_.name()},
@@ -391,8 +384,7 @@ int runRendererChild(int argc, char **argv) {
   spec.type = parser.value(typeOption).trimmed().toLower();
   spec.file = parser.value(fileOption);
   spec.preview = parser.value(previewOption);
-  if (!parser.isSet(childOption) || (spec.type != QStringLiteral("video") &&
-                                    spec.type != QStringLiteral("web")) ||
+  if (!parser.isSet(childOption) || spec.type != QStringLiteral("web") ||
       spec.file.isEmpty() ||
       !boundedInteger(parser.value(widthOption), 64, 3840, &spec.width) ||
       !boundedInteger(parser.value(heightOption), 64, 2160, &spec.height) ||
@@ -431,12 +423,7 @@ int runRendererChild(int argc, char **argv) {
     QTimer::singleShot(0, [] { ::kill(::getpid(), SIGKILL); });
   }
 
-  std::unique_ptr<Renderer> renderer;
-  if (spec.type == QStringLiteral("video")) {
-    renderer = std::make_unique<VideoRenderer>(spec);
-  } else {
-    renderer = std::make_unique<WebRenderer>(spec);
-  }
+  std::unique_ptr<Renderer> renderer = std::make_unique<WebRenderer>(spec);
   // Binary SHM transport replaces JPEG-over-JSON for large frames.  It is
   // disabled through the environment for protocol-level tests and direct
   // debugging invocations that expect the legacy JPEG line format.

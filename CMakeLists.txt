@@ -47,12 +47,34 @@ target_include_directories(anispaper-layer-shell-probe PRIVATE ${PROBE_GENERATED
 target_link_libraries(anispaper-layer-shell-probe PRIVATE PkgConfig::WAYLAND_CLIENT)
 target_compile_options(anispaper-layer-shell-probe PRIVATE -Wall -Wextra -Wpedantic)
 
-find_package(Qt6 6.2 REQUIRED COMPONENTS Core Network Gui OpenGL Widgets WebEngineCore WebEngineWidgets WebChannel Quick Qml QuickControls2 DBus)
+find_package(Threads REQUIRED)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Core Network Gui Widgets WebEngineCore WebEngineWidgets WebChannel Quick Qml QuickControls2 DBus)
 find_package(KF6Auth 6.0 QUIET)
-pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+pkg_check_modules(LIBVA QUIET IMPORTED_TARGET libva libva-drm)
 pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
+
+# Dedicated, zero-Qt, zero-OpenGL, zero-libmpv video wallpaper renderer child.
+# Uses FFmpeg + VA-API DRM hardware decode/VPP (with clean software fallback)
+# writing RGBA8888 directly into POSIX SHM.
+add_executable(anis-paper-video-engine
+    src/video_engine/main.cpp
+)
+target_compile_features(anis-paper-video-engine PRIVATE cxx_std_20)
+target_link_libraries(anis-paper-video-engine PRIVATE
+    PkgConfig::FFMPEG
+    PkgConfig::JPEG
+    Threads::Threads
+    ${CMAKE_DL_LIBS}
+)
+if(LIBVA_FOUND)
+  target_link_libraries(anis-paper-video-engine PRIVATE PkgConfig::LIBVA)
+  target_compile_definitions(anis-paper-video-engine PRIVATE ANISPAPER_HAVE_VAAPI=1)
+endif()
+target_compile_options(anis-paper-video-engine PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(anis-paper-video-engine PROPERTIES AUTOMOC OFF AUTORCC OFF)
 
 # Offscreen Wallpaper Engine scene renderer child (vendored engine).  The
 # child runs in its own process so scene parsing/shaders/GL never touch the
@@ -92,6 +114,37 @@ target_link_libraries(anispaper-bridge PUBLIC Qt6::Core Qt6::Gui)
 target_compile_options(anispaper-bridge PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(anispaper-bridge PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# Dedicated web wallpaper worker so Chromium/QtWebEngine is never linked into
+# anis-paperd or loaded during video/scene playback.
+add_executable(anis-paper-web-engine
+    src/renderers/web_engine_main.cpp
+    src/common/wayland_monitor.h
+    src/common/wayland_monitor.cpp
+    src/renderers/renderer.h
+    src/renderers/shm_frame_transport.h
+    src/renderers/shm_frame_transport.cpp
+    src/renderers/static_image_renderer.h
+    src/renderers/static_image_renderer.cpp
+    src/renderers/web_renderer.h
+    src/renderers/web_renderer.cpp
+    src/renderers/renderer_child.h
+    src/renderers/renderer_child.cpp
+)
+target_compile_features(anis-paper-web-engine PRIVATE cxx_std_20)
+target_link_libraries(anis-paper-web-engine PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::WebEngineCore
+    Qt6::WebEngineWidgets
+    Qt6::WebChannel
+    anispaper-bridge
+    PkgConfig::WAYLAND_CLIENT
+    PkgConfig::XRANDR
+    PkgConfig::X11
+)
+target_compile_options(anis-paper-web-engine PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(anis-paperd
     src/daemon/main.cpp
     src/daemon/plasma_login_manager.h
@@ -102,24 +155,20 @@ add_executable(anis-paperd
     src/daemon/plasma_wallpaper_activator.cpp
     src/common/gpu_vendor.h
     src/common/gpu_vendor.cpp
+    src/common/wayland_monitor.h
     src/common/wayland_monitor.cpp
     src/renderers/renderer.h
-    src/renderers/shm_frame_transport.h
-    src/renderers/shm_frame_transport.cpp
     src/renderers/static_image_renderer.h
     src/renderers/static_image_renderer.cpp
     src/renderers/scene_renderer.h
     src/renderers/scene_renderer.cpp
     src/renderers/isolated_renderer.h
     src/renderers/isolated_renderer.cpp
-    src/renderers/video_renderer.h
-    src/renderers/video_renderer.cpp
-    src/renderers/web_renderer.h
-    src/renderers/web_renderer.cpp
     src/renderers/renderer_manager.h
     src/renderers/renderer_manager.cpp
     src/renderers/renderer_child.h
-    src/renderers/renderer_child.cpp
+    src/renderers/child_launcher.h
+    src/renderers/child_launcher.cpp
 )
 target_compile_features(anis-paperd PRIVATE cxx_std_20)
 target_link_libraries(anis-paperd PRIVATE
@@ -127,16 +176,15 @@ target_link_libraries(anis-paperd PRIVATE
     Qt6::Network
     Qt6::DBus
     Qt6::Gui
-    Qt6::OpenGL
-    Qt6::Widgets
-    Qt6::WebEngineCore
-    Qt6::WebEngineWidgets
-    Qt6::WebChannel
     anispaper-bridge
     PkgConfig::WAYLAND_CLIENT
     PkgConfig::XRANDR
     PkgConfig::X11
-    PkgConfig::MPV
+)
+target_compile_definitions(anis-paperd PRIVATE
+    ANISPAPER_BUILD_BIN_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    ANISPAPER_INSTALL_BIN_DIR="${CMAKE_INSTALL_PREFIX}/bin"
+    ANISPAPER_INSTALL_DATA_DIR="${CMAKE_INSTALL_PREFIX}/share"
 )
 if(KF6Auth_FOUND)
   target_link_libraries(anis-paperd PRIVATE KF6::AuthCore)
@@ -155,7 +203,7 @@ target_compile_features(anispaper-plasma-output-map PRIVATE cxx_std_20)
 target_include_directories(anispaper-plasma-output-map PRIVATE ${PROBE_GENERATED_DIR})
 target_link_libraries(anispaper-plasma-output-map PRIVATE Qt6::Core Qt6::Gui Qt6::DBus PkgConfig::WAYLAND_CLIENT PkgConfig::XRANDR PkgConfig::X11)
 target_compile_options(anispaper-plasma-output-map PRIVATE -Wall -Wextra -Wpedantic)
-add_dependencies(anis-paperd anispaper-plasma-output-map)
+add_dependencies(anis-paperd anispaper-plasma-output-map anis-paper-video-engine anis-paper-web-engine)
 
 add_executable(anis-paper-ui
     src/ui/main.cpp
@@ -205,7 +253,7 @@ set_target_properties(anispaperframeprovider PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${ANISPAPER_FRAME_QML_BUILD_DIR}
 )
 
-install(TARGETS anis-paperd anispaper-plasma-output-map anis-paper-ui RUNTIME DESTINATION bin)
+install(TARGETS anis-paperd anis-paper-video-engine anis-paper-web-engine anispaper-plasma-output-map anis-paper-ui RUNTIME DESTINATION bin)
 install(FILES packaging/applications/org.anispaper.ui.desktop DESTINATION share/applications)
 install(FILES packaging/plasma/AnisStarlight.colors DESTINATION share/color-schemes)
 if(ANISPAPER_ENABLE_SCENE_ENGINE)
@@ -244,10 +292,15 @@ install(FILES packaging/kwin/anispaper-fullscreen/metadata.json
     DESTINATION share/kwin/scripts/anispaper-fullscreen)
 install(FILES packaging/kwin/anispaper-fullscreen/contents/code/main.js
     DESTINATION share/kwin/scripts/anispaper-fullscreen/contents/code)
-configure_file(packaging/systemd/anispaper.service.in anispaper.service @ONLY)
+# Name the user unit following the XDG/systemd app-<desktop-id>.service
+# convention so KDE Plasma System Monitor (libksysguard ApplicationDataModel)
+# groups anis-paperd and all renderer children under "AnisPaper" with the
+# anis-star icon from org.anispaper.ui.desktop.  Alias=anispaper.service keeps
+# all existing systemctl/journalctl commands working.
+configure_file(packaging/systemd/anispaper.service.in app-org.anispaper.ui.service @ONLY)
 # User units are discovered under $XDG_DATA_HOME/systemd/user.  With
 # --prefix ~/.local this expands to ~/.local/share/systemd/user, not lib/.
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/anispaper.service DESTINATION share/systemd/user)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/app-org.anispaper.ui.service DESTINATION share/systemd/user)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME sddm_helper
@@ -317,6 +370,8 @@ if(BUILD_TESTING)
       src/renderers/renderer.h
       src/renderers/isolated_renderer.h
       src/renderers/isolated_renderer.cpp
+      src/renderers/child_launcher.h
+      src/renderers/child_launcher.cpp
       src/common/wayland_monitor.h
       src/common/wayland_monitor.cpp)
   target_compile_features(anispaper-isolated-renderer-cleanup-test PRIVATE cxx_std_20)
@@ -329,6 +384,7 @@ if(BUILD_TESTING)
       tests/scene_session_recovery_test.cpp
       src/renderers/renderer.h
       src/renderers/isolated_renderer.h src/renderers/isolated_renderer.cpp
+      src/renderers/child_launcher.h src/renderers/child_launcher.cpp
       src/renderers/renderer_manager.h src/renderers/renderer_manager.cpp
       src/renderers/scene_renderer.h src/renderers/scene_renderer.cpp
       src/renderers/static_image_renderer.h src/renderers/static_image_renderer.cpp
@@ -419,4 +475,25 @@ if(BUILD_TESTING)
   add_test(NAME game_pause_contract COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/game_pause_contract.py)
   add_test(NAME gaming_blacklist_contract COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gaming_blacklist_contract.py)
   add_test(NAME signal_shutdown_contract COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/signal_shutdown_contract.py)
+  add_test(NAME occlusion_pause COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/occlusion_pause_test.py)
+  add_test(NAME scene_framing_contract COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scene_framing_contract.py)
+  add_test(NAME runtime_optimizations_contract COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_optimizations_contract.py)
+  if(ANISPAPER_ENABLE_SCENE_ENGINE)
+    add_executable(anispaper-scene-framing-test
+        tests/scene_framing_test.cpp
+        third_party/linux-wallpaperengine/src/WallpaperEngine/Logging/Log.cpp
+        third_party/linux-wallpaperengine/src/WallpaperEngine/Render/WallpaperState.cpp)
+    target_compile_features(anispaper-scene-framing-test PRIVATE cxx_std_20)
+    target_include_directories(anispaper-scene-framing-test PRIVATE
+        third_party/linux-wallpaperengine/src
+        third_party/glfw/include)
+    if(ANISPAPER_ELF_LOADER)
+      add_test(NAME scene_framing
+          COMMAND ${ANISPAPER_ELF_LOADER} $<TARGET_FILE:anispaper-scene-framing-test>)
+    else()
+      add_test(NAME scene_framing
+          COMMAND $<TARGET_FILE:anispaper-scene-framing-test>)
+    endif()
+  endif()
+  add_test(NAME video_engine_memory COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/video_engine_memory_test.py $<TARGET_FILE:anis-paperd> $<TARGET_FILE:anis-paper-video-engine>)
 endif()

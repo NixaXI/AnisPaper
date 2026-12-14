@@ -22,6 +22,7 @@
 #include <jpeglib.h>
 
 #include <fcntl.h>
+#include <malloc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -137,6 +138,7 @@ struct StageProfiler {
 StageProfiler g_profiler;
 
 std::atomic<bool> g_paused { false };
+std::atomic<bool> g_readyEmitted { false };
 std::atomic<int> g_targetFps { 60 };
 WallpaperApplication* g_app = nullptr;
 
@@ -236,7 +238,7 @@ uint64_t fnv1aSample (const unsigned char* data, size_t length, size_t step) {
 // ever sent through the JSON channel.
 
 constexpr uint32_t kTransportVersion = 1;
-constexpr uint32_t kTransportBuffers = 3;
+constexpr uint32_t kTransportBuffers = 2;
 
 struct SceneTransportHeader {
     char magic [4];            // "ANST"
@@ -340,6 +342,118 @@ struct SceneTransport {
     }
 };
 
+// Direct writer into the daemon-owned /anispaper-<OUTPUT> FrameBridge SHM.
+// Exact 32-byte FrameHeader ABI from src/bridge/frame_protocol.h.
+// Never creates or unlinks the SHM object; the daemon retains ownership.
+struct __attribute__((packed)) DirectBridgeHeader {
+    char magic [4];
+    uint32_t width;
+    uint32_t height;
+    uint64_t frameNo;
+    uint64_t timestampNs;
+    uint32_t stride;
+};
+
+static_assert (sizeof (DirectBridgeHeader) == 32,
+               "DirectBridgeHeader ABI drifted from src/bridge/frame_protocol.h");
+
+struct DirectBridgeWriter {
+    ::std::string name;
+    int fd = -1;
+    void* mapping = nullptr;
+    size_t mappingSize = 0;
+    DirectBridgeHeader* header = nullptr;
+    unsigned char* pixels = nullptr;
+    uint64_t lastPublished = 0;
+    bool inWrite = false;
+
+    uint64_t loadFrameNo () const {
+        if (!header) return 0;
+        uint64_t value = 0;
+        __atomic_load (&header->frameNo, &value, __ATOMIC_ACQUIRE);
+        return value;
+    }
+    void storeFrameNo (uint64_t value) {
+        if (!header) return;
+        __atomic_store (&header->frameNo, &value, __ATOMIC_RELEASE);
+    }
+
+    bool open (const ::std::string& path, int width, int height) {
+        destroy ();
+        if (path.rfind ("/anispaper-", 0) != 0 || path.find ('/', 1) != ::std::string::npos) {
+            return false;
+        }
+        const size_t expectedPayload = static_cast<size_t> (width) * static_cast<size_t> (height) * 4;
+        const size_t expectedTotal = sizeof (DirectBridgeHeader) + expectedPayload;
+        fd = ::shm_open (path.c_str (), O_RDWR | O_CLOEXEC, 0);
+        if (fd < 0) return false;
+        struct stat st {};
+        if (::fstat (fd, &st) != 0 || static_cast<size_t> (st.st_size) < expectedTotal) {
+            destroy ();
+            return false;
+        }
+        mappingSize = static_cast<size_t> (st.st_size);
+        mapping = ::mmap (nullptr, mappingSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapping == MAP_FAILED) {
+            mapping = nullptr;
+            destroy ();
+            return false;
+        }
+        header = static_cast<DirectBridgeHeader*> (mapping);
+        if (::memcmp (header->magic, "ANIS", 4) != 0 ||
+            header->width != static_cast<uint32_t> (width) ||
+            header->height != static_cast<uint32_t> (height) ||
+            header->stride != static_cast<uint32_t> (width) * 4U) {
+            destroy ();
+            return false;
+        }
+        name = path;
+        pixels = static_cast<unsigned char*> (mapping) + sizeof (DirectBridgeHeader);
+        lastPublished = loadFrameNo ();
+        inWrite = false;
+        return true;
+    }
+
+    unsigned char* beginWrite (uint64_t* outSeq) {
+        const uint64_t wire = loadFrameNo ();
+        if (wire > lastPublished) lastPublished = wire;
+        const uint64_t next = lastPublished + 1;
+        if (outSeq) *outSeq = next;
+        storeFrameNo (0);
+        inWrite = true;
+        return pixels;
+    }
+    void commitWrite (uint64_t seq) {
+        if (!header) return;
+        header->timestampNs = monotonicNs ();
+        storeFrameNo (seq);
+        lastPublished = seq;
+        inWrite = false;
+    }
+    void abortWrite () {
+        if (!header || !inWrite) return;
+        storeFrameNo (lastPublished);
+        inWrite = false;
+    }
+    void destroy () {
+        if (inWrite) abortWrite ();
+        if (mapping) {
+            ::munmap (mapping, mappingSize);
+            mapping = nullptr;
+        }
+        header = nullptr;
+        pixels = nullptr;
+        if (fd >= 0) {
+            ::close (fd);
+            fd = -1;
+        }
+        name.clear ();
+        mappingSize = 0;
+        lastPublished = 0;
+        inWrite = false;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // GPU crop/flip/scale + asynchronous readback
 //
@@ -399,15 +513,21 @@ struct AsyncReadback {
     }
 
     // GPU-side crop/flip/scale of `sourceFbo`'s content into the scratch FBO
-    // followed by an asynchronous readPixels into a PBO.  Returns false when
-    // no free PBO is available (consumer side is falling behind).
-    bool submit (GLuint sourceFbo, int sx0, int sy0, int sx1, int sy1, uint64_t seq) {
+    // (supporting letterboxed destination rectangles for fit mode) followed by
+    // an asynchronous readPixels into a PBO.
+    bool submit (GLuint sourceFbo, int sx0, int sy0, int sx1, int sy1,
+                 int dx0, int dy0, int dx1, int dy1, bool clearLetterbox, uint64_t seq) {
         if (scratchFbo == 0 || freePbos.empty ()) {
             return false;
         }
         glBindFramebuffer (GL_READ_FRAMEBUFFER, sourceFbo);
         glBindFramebuffer (GL_DRAW_FRAMEBUFFER, scratchFbo);
-        glBlitFramebuffer (sx0, sy0, sx1, sy1, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        if (clearLetterbox) {
+            glViewport (0, 0, width, height);
+            glClearColor (10.0f / 255.0f, 13.0f / 255.0f, 20.0f / 255.0f, 1.0f);
+            glClear (GL_COLOR_BUFFER_BIT);
+        }
+        glBlitFramebuffer (sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
         const GLuint pbo = freePbos.back ();
         freePbos.pop_back ();
@@ -490,6 +610,7 @@ struct AsyncReadback {
 
 AsyncReadback g_readback;
 SceneTransport g_transport;
+DirectBridgeWriter g_directBridge;
 
 // Queues the GPU-side capture of the current wallpaper frame into the PBO
 // ring (crop + flip + scale via blit, then asynchronous read).  Returns false
@@ -509,10 +630,27 @@ bool captureFrame (WallpaperApplication& app, int width, int height, uint64_t se
     }
     const auto [ustart, uend, vstart, vend] = wallpaper->getState ().getTextureUVs ();
     const bool vflip = renderContext.getOutput ().renderVFlip ();
-    const int sx0 = ::std::clamp (static_cast<int> (ustart * srcWidth), 0, srcWidth - 1);
-    const int sx1 = ::std::clamp (static_cast<int> (uend * srcWidth + 0.5f), 1, srcWidth);
-    const int sy0 = ::std::clamp (static_cast<int> (vstart * srcHeight), 0, srcHeight - 1);
-    const int sy1 = ::std::clamp (static_cast<int> (vend * srcHeight + 0.5f), 1, srcHeight);
+    const float uMin = ::std::min (ustart, uend);
+    const float uMax = ::std::max (ustart, uend);
+    const float vMin = ::std::min (vstart, vend);
+    const float vMax = ::std::max (vstart, vend);
+    const float uSpan = uMax - uMin;
+    const float vSpan = vMax - vMin;
+    if (uSpan <= 1e-6f || vSpan <= 1e-6f) {
+        return false;
+    }
+
+    // Map UV bounds cleanly for both crop (fill: [0..1] sub-range) and
+    // letterbox (fit: UVs extending outside [0..1]).
+    int sx0 = ::std::clamp (static_cast<int> (::std::lround (::std::max (0.0f, uMin) * srcWidth)), 0, srcWidth - 1);
+    int sx1 = ::std::clamp (static_cast<int> (::std::lround (::std::min (1.0f, uMax) * srcWidth)), 1, srcWidth);
+    int sy0 = ::std::clamp (static_cast<int> (::std::lround (::std::max (0.0f, vMin) * srcHeight)), 0, srcHeight - 1);
+    int sy1 = ::std::clamp (static_cast<int> (::std::lround (::std::min (1.0f, vMax) * srcHeight)), 1, srcHeight);
+    int dx0 = ::std::clamp (static_cast<int> (::std::lround ((0.0f - uMin) / uSpan * width)), 0, width - 1);
+    int dx1 = ::std::clamp (static_cast<int> (::std::lround ((1.0f - uMin) / uSpan * width)), 1, width);
+    int dy0 = ::std::clamp (static_cast<int> (::std::lround ((0.0f - vMin) / vSpan * height)), 0, height - 1);
+    int dy1 = ::std::clamp (static_cast<int> (::std::lround ((1.0f - vMin) / vSpan * height)), 1, height);
+    const bool clearLetterbox = dx0 > 0 || dx1 < width || dy0 > 0 || dy1 < height;
     // ANISPAPER_SCENE_GEOMETRY=1 dumps the full coordinate chain once so the
     // scene source resolution, the UV crop, the hidden GLFW viewport and the
     // transport size can be compared without guessing.
@@ -524,10 +662,10 @@ bool captureFrame (WallpaperApplication& app, int width, int height, uint64_t se
         ::fprintf (stderr,
                    "[scene-geometry] transport=%dx%d wallpaper=%dx%d vflip=%d\n"
                    "[scene-geometry] UVs u=[%.6f,%.6f] v=[%.6f,%.6f]\n"
-                   "[scene-geometry] blitSrc=(%d,%d)-(%d,%d) -> %dx%d\n"
+                   "[scene-geometry] blitSrc=(%d,%d)-(%d,%d) -> dst=(%d,%d)-(%d,%d) clear=%d\n"
                    "[scene-geometry] output full=%dx%d viewports=%zu\n",
                    width, height, srcWidth, srcHeight, vflip ? 1 : 0, ustart, uend,
-                   vstart, vend, sx0, sy0, sx1, sy1, width, height,
+                   vstart, vend, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, clearLetterbox ? 1 : 0,
                    output.getFullWidth (), output.getFullHeight (), viewports.size ());
         for (const auto& [name, viewport] : viewports) {
             ::fprintf (stderr, "[scene-geometry]   viewport %s = (%d,%d,%d,%d) single=%d\n",
@@ -556,11 +694,13 @@ bool captureFrame (WallpaperApplication& app, int width, int height, uint64_t se
     }
 
     if (vflip) {
-        return g_readback.submit (wallpaper->getWallpaperFramebuffer (), sx0, sy0, sx1, sy1, seq);
+        return g_readback.submit (wallpaper->getWallpaperFramebuffer (),
+                                  sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, clearLetterbox, seq);
     }
     // GL textures are bottom-up; the bridge/plasma pipeline is top-down.
     // Inverting the blit's source rectangle flips on the GPU for free.
-    return g_readback.submit (wallpaper->getWallpaperFramebuffer (), sx0, sy1, sx1, sy0, seq);
+    return g_readback.submit (wallpaper->getWallpaperFramebuffer (),
+                              sx0, sy1, sx1, sy0, dx0, dy0, dx1, dy1, clearLetterbox, seq);
 }
 
 
@@ -598,16 +738,30 @@ void stdinCommandLoop (ApplicationContext* context) {
     while (context->state.general.keepRunning) {
         pending.clear ();
         const ssize_t count = ::read (STDIN_FILENO, buffer, sizeof (buffer));
-        if (count <= 0) {
+        if (count == 0) {
+            // EOF on control pipe: stop polling instead of waking every 50ms.
+            return;
+        }
+        if (count < 0) {
+            if (errno == EINTR) continue;
             ::std::this_thread::sleep_for (::std::chrono::milliseconds (50));
             continue;
         }
         pending.append (buffer, static_cast<size_t> (count));
         if (pending.find ("\"pause\"") != ::std::string::npos) {
-            g_paused = true;
+            g_paused.store (true, std::memory_order_release);
+            if (g_app && g_readyEmitted.load (std::memory_order_acquire)) {
+                g_app->setExternalPause (true);
+            }
         } else if (pending.find ("\"resume\"") != ::std::string::npos) {
-            g_paused = false;
+            g_paused.store (false, std::memory_order_release);
+            if (g_app) {
+                g_app->setExternalPause (false);
+            }
         } else if (pending.find ("\"stop\"") != ::std::string::npos) {
+            if (g_app) {
+                g_app->setExternalPause (false);
+            }
             context->state.general.keepRunning = false;
         } else if (pending.find ("\"configure\"") != ::std::string::npos) {
             const auto extractNumber = [&pending] (const char* key) -> double {
@@ -649,6 +803,9 @@ void signalHandler (int) {
 } // namespace
 
 int main (int argc, char* argv []) {
+    ::mallopt (M_ARENA_MAX, 2);
+    ::mallopt (M_MMAP_THRESHOLD, 128 * 1024);
+    ::mallopt (M_TRIM_THRESHOLD, 256 * 1024);
     // The upstream engine may parse a malformed Workshop project from an
     // internal callback/thread.  Letting that reach std::terminate turns a
     // useful nlohmann diagnostic into SIGABRT and deprives the parent of its
@@ -674,6 +831,7 @@ int main (int argc, char* argv []) {
     ::std::filesystem::path projectDir;
     int width = 1920, height = 1080, fps = 60, volume = 0;
     ::std::string scaling = "fill";
+    ::std::string bridgeShmPath;
     ::std::vector<::std::string> setProperties;
     for (int i = 1; i < argc; ++i) {
         const ::std::string arg = argv [i];
@@ -689,6 +847,8 @@ int main (int argc, char* argv []) {
             volume = ::std::stoi (argv [++i]);
         } else if (arg == "--scaling" && i + 1 < argc) {
             scaling = argv [++i];
+        } else if (arg == "--bridge-shm" && i + 1 < argc) {
+            bridgeShmPath = argv [++i];
         } else if (arg == "--set-property" && i + 1 < argc) {
             setProperties.emplace_back (argv [++i]);
         }
@@ -720,6 +880,7 @@ int main (int argc, char* argv []) {
         "--volume",
         ::std::to_string (volume),
         "--noautomute",
+        "--disable-parallax",
         "--window",
         "0x0x" + ::std::to_string (width) + "x" + ::std::to_string (height),
         "--scaling",
@@ -778,6 +939,7 @@ int main (int argc, char* argv []) {
         uint64_t submitSeq = 0;
         bool readyEmitted = false;
         bool readbackReady = false;
+        bool useDirectBridge = false;
         bool useTransport = false;
         ::std::vector<unsigned char> fallbackPixels;  // JPEG fallback only
         ::std::vector<unsigned char> fallbackRgb;     // JPEG fallback only
@@ -796,23 +958,32 @@ int main (int argc, char* argv []) {
                 // The scratch FBO and PBO ring must be created on the render
                 // thread, once the GL context is fully initialized.
                 readbackReady = g_readback.initialize (width, height);
-                useTransport = readbackReady && !jpegFallback
-                    && g_transport.create (width, height);
-                if (useTransport) {
-                    emitJson ("{\"event\":\"transport\",\"path\":\"" + g_transport.name
-                              + "\",\"width\":" + ::std::to_string (width)
-                              + ",\"height\":" + ::std::to_string (height)
-                              + ",\"stride\":" + ::std::to_string (width * 4)
-                              + ",\"buffers\":" + ::std::to_string (kTransportBuffers) + "}");
+                useDirectBridge = readbackReady && !jpegFallback && !bridgeShmPath.empty ()
+                    && g_directBridge.open (bridgeShmPath, width, height);
+                if (useDirectBridge) {
+                    emitJson ("{\"event\":\"direct-bridge\",\"path\":\"" + g_directBridge.name + "\"}");
                 } else {
-                    ::fprintf (stderr, "scene-engine: binary transport unavailable, "
-                                       "falling back to JPEG over JSON\n");
-                    ::fflush (stderr);
+                    useTransport = readbackReady && !jpegFallback
+                        && g_transport.create (width, height);
+                    if (useTransport) {
+                        emitJson ("{\"event\":\"transport\",\"path\":\"" + g_transport.name
+                                  + "\",\"width\":" + ::std::to_string (width)
+                                  + ",\"height\":" + ::std::to_string (height)
+                                  + ",\"stride\":" + ::std::to_string (width * 4)
+                                  + ",\"buffers\":" + ::std::to_string (kTransportBuffers) + "}");
+                    } else {
+                        ::fprintf (stderr, "scene-engine: binary transport unavailable, "
+                                           "falling back to JPEG over JSON\n");
+                        ::fflush (stderr);
+                    }
                 }
                 emitReady ("scene");
+                g_readyEmitted.store (true, std::memory_order_release);
                 return;
             }
-            if (g_paused) {
+            static bool firstFramePublished = false;
+            if (g_paused.load (std::memory_order_acquire) && firstFramePublished) {
+                application.setExternalPause (true);
                 return;
             }
             const int targetFps = ::std::clamp (g_targetFps.load (), 1, 60);
@@ -840,19 +1011,38 @@ int main (int argc, char* argv []) {
                 return;
             }
             const uint64_t readSeq = g_readback.frontSeq ();
-            unsigned char* dst = useTransport
-                ? g_transport.slotFor (readSeq)
-                : (fallbackPixels.resize (static_cast<size_t> (width) * height * 4),
-                   fallbackPixels.data ());
+            uint64_t directSeq = 0;
+            unsigned char* dst = useDirectBridge
+                ? g_directBridge.beginWrite (&directSeq)
+                : (useTransport
+                    ? g_transport.slotFor (readSeq)
+                    : (fallbackPixels.resize (static_cast<size_t> (width) * height * 4),
+                       fallbackPixels.data ()));
             const auto t2 = StageProfiler::Clock::now ();
             const bool copied = g_readback.consume (dst);
             const auto t3 = StageProfiler::Clock::now ();
+            if (!copied && useDirectBridge) {
+                g_directBridge.abortWrite ();
+            }
             if (copied) {
-                if (useTransport) {
+                if (useDirectBridge) {
+                    g_directBridge.commitWrite (directSeq);
+                    g_profiler.count (g_profiler.publishedShm);
+                    emitJson ("{\"event\":\"frame\",\"direct\":true,\"seq\":"
+                              + ::std::to_string (directSeq) + "}");
+                    firstFramePublished = true;
+                    if (g_paused.load (std::memory_order_acquire)) {
+                        application.setExternalPause (true);
+                    }
+                } else if (useTransport) {
                     g_transport.finishWrite (readSeq);
                     g_profiler.count (g_profiler.publishedShm);
                     emitJson ("{\"event\":\"frame\",\"shm\":true,\"seq\":"
                               + ::std::to_string (readSeq) + "}");
+                    firstFramePublished = true;
+                    if (g_paused.load (std::memory_order_acquire)) {
+                        application.setExternalPause (true);
+                    }
                 } else {
                     g_profiler.count (g_profiler.publishedFallback);
                     const auto tj0 = StageProfiler::Clock::now ();
@@ -895,14 +1085,17 @@ int main (int argc, char* argv []) {
 
         app.show ();
         g_readback.shutdown ();
+        g_directBridge.destroy ();
         g_transport.destroy ();
         ::fflush (nullptr);
         return 0;
     } catch (const ::std::exception& e) {
+        g_directBridge.destroy ();
         g_transport.destroy ();
         emitFatal (::std::string ("scene initialization failed: ") + e.what ());
         return 1;
     } catch (...) {
+        g_directBridge.destroy ();
         g_transport.destroy ();
         emitFatal ("scene initialization failed with a non-standard exception");
         return 1;

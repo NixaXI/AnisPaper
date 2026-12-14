@@ -155,6 +155,9 @@
   window.anisOnBlacklist = function (list) {
     if (client) client.setGamingBlacklist(Array.isArray(list) ? list : []);
   };
+  window.anisOnCover = function (on) {
+    if (client) client.setPauseOnCover(!!on);
+  };
   window.anisOnProp = function (id, values) {
     if (client) client.setWallpaperProperties(id, values);
   };
@@ -229,6 +232,9 @@
     if (typeof A.paintBlacklist === "function") {
       A.paintBlacklist(client.gamingBlacklist || []);
     }
+    if (typeof A.paintCoverPref === "function") {
+      A.paintCoverPref(client.pauseOnCover !== false);
+    }
     if (typeof A.paintGamingActive === "function") {
       A.paintGamingActive(!!client.gamingActive);
     }
@@ -241,6 +247,13 @@
       client.gamingBlacklistChanged.connect(function () {
         if (typeof A.paintBlacklist === "function") {
           A.paintBlacklist(client.gamingBlacklist || []);
+        }
+      });
+    }
+    if (client.pauseOnCoverChanged && client.pauseOnCoverChanged.connect) {
+      client.pauseOnCoverChanged.connect(function () {
+        if (typeof A.paintCoverPref === "function") {
+          A.paintCoverPref(client.pauseOnCover !== false);
         }
       });
     }

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <utility>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -223,8 +224,12 @@ if (Entry *existing = byOutput_.value(normalizedOutput, nullptr)) {
   entry->startupTimer->setSingleShot(true);
   entry->stableTimer = new QTimer(this);
   entry->stableTimer->setSingleShot(true);
+  entry->evictTimer = new QTimer(this);
+  entry->evictTimer->setSingleShot(true);
   byOutput_.insert(normalizedOutput, entry);
   outputsByWallpaperId_[entry->spec.id].insert(normalizedOutput);
+  connect(entry->evictTimer, &QTimer::timeout, this,
+          [this, entry] { evictSceneForGaming(entry); });
   connect(entry->restartTimer, &QTimer::timeout, this, [this, entry] {
     if (!isCurrent(entry)) {
       return;
@@ -294,9 +299,15 @@ QJsonObject RendererManager::status() const {
     totalCrashes += entry->crashes;
     anySafeMode = anySafeMode || entry->safeMode;
   }
+  QStringList coveredList(coveredOutputs_.cbegin(), coveredOutputs_.cend());
+  std::sort(coveredList.begin(), coveredList.end());
+  QJsonArray coveredArray;
+  for (const QString &name : coveredList) coveredArray.append(name);
   return {{QStringLiteral("outputs"), outputs},
           {QStringLiteral("gamingMode"), gamingMode_},
           {QStringLiteral("gamingActive"), gamingActive_},
+          {QStringLiteral("pauseOnCover"), pauseOnCover_},
+          {QStringLiteral("coveredOutputs"), coveredArray},
           {QStringLiteral("watchdog"),
            QJsonObject{{QStringLiteral("count"), totalCrashes},
                        {QStringLiteral("safeMode"), anySafeMode},
@@ -310,6 +321,12 @@ void RendererManager::setGamingMode(const QString &mode) {
                  normalized == QStringLiteral("off"))
                     ? normalized
                     : QStringLiteral("auto");
+  refreshGamingState();
+}
+
+void RendererManager::setPauseOnCover(bool enabled) {
+  if (pauseOnCover_ == enabled) return;
+  pauseOnCover_ = enabled;
   refreshGamingState();
 }
 
@@ -330,9 +347,10 @@ void RendererManager::setPlaybackOptions(int fps, double volume) {
   const int boundedFps = qBound(1, fps, 60);
   const double boundedVolume = qBound(0.0, volume, 1.0);
   for (Entry *entry : std::as_const(byOutput_)) {
-    if (!entry || !entry->renderer) continue;
+    if (!entry) continue;
     entry->spec.fps = boundedFps;
     entry->spec.volume = boundedVolume;
+    if (!entry->renderer) continue;
     entry->renderer->applyPlayback(boundedFps, boundedVolume);
   }
 }
@@ -342,30 +360,31 @@ bool RendererManager::steamGameRunning(const QStringList &blacklist,
   if (reason) reason->clear();
   QDir proc(QStringLiteral("/proc"));
   const QString self = QString::number(static_cast<qint64>(::getpid()));
+  const uid_t selfUid = ::geteuid();
   const QStringList pids = proc.entryList({QStringLiteral("[0-9]*")},
                                             QDir::Dirs | QDir::NoDotAndDotDot,
                                             QDir::Name);
   for (const QString &pid : pids) {
     if (pid == self) continue;
-    QFile cmdFile(QStringLiteral("/proc/") + pid + QStringLiteral("/cmdline"));
-    QFile envFile(QStringLiteral("/proc/") + pid + QStringLiteral("/environ"));
+    const QString procBase = QStringLiteral("/proc/") + pid;
+    // Skip processes owned by other UIDs (kernel threads, root daemons):
+    // user games run under our UID and avoiding hundreds of fruitless opens
+    // cuts per-second /proc churn dramatically.
+    struct stat procStat {};
+    if (::stat(procBase.toLatin1().constData(), &procStat) != 0 ||
+        procStat.st_uid != selfUid) {
+      continue;
+    }
+    QFile cmdFile(procBase + QStringLiteral("/cmdline"));
     if (!cmdFile.open(QIODevice::ReadOnly)) continue;
-    const QByteArray cmd = cmdFile.read(256 * 1024);
+    const QByteArray cmd = cmdFile.read(64 * 1024);
+    if (cmd.isEmpty()) continue;
     const QString command = QString::fromLocal8Bit(cmd).replace(QChar::Null, QLatin1Char(' '));
-    const QString executable = QFileInfo(QStringLiteral("/proc/") + pid + QStringLiteral("/exe"))
+    const QString executable = QFileInfo(procBase + QStringLiteral("/exe"))
                                    .symLinkTarget();
     if (isAnisPaperUiProcess(command, executable)) continue;
     if (isNonGameHelper(command, executable)) continue;
     if (cmd.contains("steamwebhelper") || cmd.contains("steam-runtime")) continue;
-    QByteArray env;
-    if (envFile.open(QIODevice::ReadOnly)) {
-      env = envFile.read(256 * 1024);
-    }
-    const QString steamAppId = !environmentValue(env, "STEAM_COMPAT_APP_ID").isEmpty()
-                                   ? environmentValue(env, "STEAM_COMPAT_APP_ID")
-                                   : (!environmentValue(env, "SteamAppId").isEmpty()
-                                          ? environmentValue(env, "SteamAppId")
-                                          : environmentValue(env, "SteamGameId"));
     const QString lowerCommand = command.toLower();
     const bool knownGameRuntime =
         lowerCommand.contains(QStringLiteral("/steamapps/common/")) ||
@@ -376,6 +395,20 @@ bool RendererManager::steamGameRunning(const QStringList &blacklist,
         lowerCommand.contains(QStringLiteral("/wine")) ||
         lowerCommand.contains(QStringLiteral("wine64")) ||
         lowerCommand.contains(QStringLiteral("gamescope"));
+    QString steamAppId;
+    // Only open and read /proc/<pid>/environ when the process already shows
+    // game-runtime evidence; avoids reading hundreds of environ files/sec.
+    if (knownGameRuntime) {
+      QFile envFile(procBase + QStringLiteral("/environ"));
+      if (envFile.open(QIODevice::ReadOnly)) {
+        const QByteArray env = envFile.read(128 * 1024);
+        steamAppId = !environmentValue(env, "STEAM_COMPAT_APP_ID").isEmpty()
+                         ? environmentValue(env, "STEAM_COMPAT_APP_ID")
+                         : (!environmentValue(env, "SteamAppId").isEmpty()
+                                ? environmentValue(env, "SteamAppId")
+                                : environmentValue(env, "SteamGameId"));
+      }
+    }
     const auto detected = [&](const QString &why) {
       if (reason) {
         *reason = QStringLiteral("pid=%1 ppid=%2 exe=%3 SteamAppId=%4 reason=%5")
@@ -428,6 +461,13 @@ void RendererManager::setCoveredOutputs(const QStringList &outputs) {
   }
   if (next == coveredOutputs_) return;
   coveredOutputs_ = next;
+  QStringList sorted(coveredOutputs_.cbegin(), coveredOutputs_.cend());
+  std::sort(sorted.begin(), sorted.end());
+  qInfo().noquote() << "ANISPAPER_OCCLUSION"
+                    << (sorted.isEmpty()
+                            ? QStringLiteral("cleared")
+                            : QStringLiteral("covered=[%1]").arg(sorted.join(QLatin1Char(','))))
+                    << "pauseOnCover=" << (pauseOnCover_ ? "on" : "off");
   refreshGamingState();
 }
 
@@ -444,41 +484,74 @@ void RendererManager::refreshGamingState() {
   } else {
     reason = QStringLiteral("settings gamingMode=off");
   }
-  // Occlusion is per-output: a fullscreen window on one screen must not freeze
-  // the wallpaper the user is still looking at on the other.  Reported by the
-  // KWin script (packaging/kwin), since KWin exposes no window-state protocol
-  // to ordinary Wayland clients.
-  const bool honourCovered = gamingMode_ != QStringLiteral("off");
-  const bool anyCovered = honourCovered && !coveredOutputs_.isEmpty();
-  const bool active = pauseAll || anyCovered;
-  if (active != gamingActive_) {
-    gamingActive_ = active;
-    QString detail = reason;
-    if (!pauseAll && anyCovered) {
-      QStringList names(coveredOutputs_.cbegin(), coveredOutputs_.cend());
-      std::sort(names.begin(), names.end());
-      detail = QStringLiteral("windows cover %1").arg(names.join(QLatin1Char(',')));
-    }
+  if (pauseAll != gamingActive_) {
+    gamingActive_ = pauseAll;
     qInfo().noquote() << "ANISPAPER_GAMING_MODE"
                       << (gamingActive_ ? "activated" : "deactivated")
-                      << "mode=" << gamingMode_ << detail;
+                      << "mode=" << gamingMode_ << reason;
   }
+  // Occlusion is per-output: a maximized, fullscreen, or covering window on
+  // one screen pauses only that screen's renderer while the other screen keeps
+  // animating.  Reported by the KWin script (packaging/kwin), since KWin
+  // exposes no window-state protocol to ordinary Wayland clients.
+  const bool honourCovered = pauseOnCover_;
   for (Entry *entry : std::as_const(byOutput_)) {
-    if (!entry || !entry->renderer) continue;
+    if (!entry || entry->safeMode) continue;
     const bool shouldPause =
         pauseAll || (honourCovered && coveredOutputs_.contains(entry->output));
-    if (shouldPause == entry->occluded) continue;
-    entry->occluded = shouldPause;
-    if (shouldPause) {
-      entry->renderer->pause();
-    } else if (entry->renderer->isRunning()) {
-      entry->renderer->resume();
-      if (!entry->rendererReady && !entry->safeMode) {
-        entry->startupTimer->start(startupWindowMs(entry->spec,
-                                                   entry->sceneNativeUnsupported));
+    if (entry->gamingEvicted) {
+      if (!shouldPause) {
+        entry->gamingEvicted = false;
+        entry->occluded = false;
+        qInfo().noquote() << "ANISPAPER_SCENE_RESTORED output=" << entry->output;
+        createRenderer(entry, false);
+      }
+      continue;
+    }
+    if (!entry->renderer) continue;
+    if (shouldPause != entry->occluded) {
+      entry->occluded = shouldPause;
+      if (shouldPause) {
+        entry->renderer->pause();
+      } else if (entry->renderer->isRunning()) {
+        entry->renderer->resume();
+        if (!entry->rendererReady && !entry->safeMode) {
+          entry->startupTimer->start(startupWindowMs(entry->spec,
+                                                     entry->sceneNativeUnsupported));
+        }
       }
     }
+    const bool canEvict = pauseAll &&
+                          entry->spec.type == QStringLiteral("scene") &&
+                          !entry->sceneNativeUnsupported &&
+                          entry->rendererReady;
+    if (canEvict) {
+      const int delay = sceneGamingEvictDelayMs();
+      if (delay > 0 && entry->evictTimer && !entry->evictTimer->isActive()) {
+        entry->evictTimer->start(delay);
+      }
+    } else if (!pauseAll && entry->evictTimer && entry->evictTimer->isActive()) {
+      entry->evictTimer->stop();
+    }
   }
+}
+
+void RendererManager::evictSceneForGaming(Entry *entry) {
+  if (!isCurrent(entry) || !gamingActive_ || !entry->occluded ||
+      entry->safeMode || entry->gamingEvicted || !entry->renderer ||
+      entry->spec.type != QStringLiteral("scene") ||
+      entry->sceneNativeUnsupported) {
+    return;
+  }
+  // Keep the child alive until a frame is present in the output bridge so the
+  // desktop stays frozen on the real scene rather than a blank fallback.
+  if (!entry->rendererReady || !bridges_.hasFrame(entry->output)) {
+    return;
+  }
+  destroyRenderer(entry);
+  entry->gamingEvicted = true;
+  qInfo().noquote() << "ANISPAPER_SCENE_EVICTED output=" << entry->output
+                    << "reason=gaming";
 }
 
 RendererSpec RendererManager::makeSpec(const QJsonObject &item,
@@ -549,6 +622,7 @@ void RendererManager::createRenderer(Entry *entry, bool staticFallback) {
   entry->renderer = renderer;
   entry->rendererReady = false;
   entry->occluded = false;
+  entry->gamingEvicted = false;
   if (auto *isolated = qobject_cast<IsolatedRenderer *>(renderer)) {
     isolated->setSceneTransportCallbacks(
         [this, entry](const SceneTransportView &source, quint64 *lastSceneFrame) {
@@ -558,6 +632,15 @@ void RendererManager::createRenderer(Entry *entry, bool staticFallback) {
         [this, entry] {
           return isCurrent(entry) ? bridges_.snapshot(entry->output) : QImage();
         });
+    const QString bridgeName = bridges_.name(entry->output);
+    const QSize bridgeSize = bridges_.frameSize(entry->output);
+    if (!bridgeName.isEmpty() && bridgeSize.isValid()) {
+      isolated->setDirectBridgeTarget(
+          bridgeName, bridgeSize,
+          [this, entry](quint64 seq) {
+            if (isCurrent(entry)) bridges_.syncFrameNo(entry->output, seq);
+          });
+    }
   }
   connect(renderer, &Renderer::fatal, this, [this, entry](const QString &reason) {
     handleFailure(entry, reason);
@@ -570,6 +653,13 @@ void RendererManager::createRenderer(Entry *entry, bool staticFallback) {
     entry->startupTimer->stop();
     if (!entry->safeMode) {
       entry->stableTimer->start(stableWindowMs());
+    }
+    if (gamingActive_ && entry->occluded && !entry->safeMode &&
+        !entry->gamingEvicted && entry->spec.type == QStringLiteral("scene") &&
+        !entry->sceneNativeUnsupported && entry->evictTimer &&
+        !entry->evictTimer->isActive()) {
+      const int delay = sceneGamingEvictDelayMs();
+      if (delay > 0) entry->evictTimer->start(delay);
     }
   });
   connect(renderer, &Renderer::frameReady, this,
@@ -619,8 +709,8 @@ void RendererManager::createRenderer(Entry *entry, bool staticFallback) {
   // window on the other screen must not freeze this one.
   const bool pauseThisOutput =
       gamingMode_ == QStringLiteral("on") ||
-      (gamingMode_ != QStringLiteral("off") &&
-       (coveredOutputs_.contains(entry->output) || steamGameRunning(gamingBlacklist_)));
+      (pauseOnCover_ && coveredOutputs_.contains(entry->output)) ||
+      (gamingMode_ == QStringLiteral("auto") && steamGameRunning(gamingBlacklist_));
   if (pauseThisOutput && !staticFallback) {
     renderer->pause();
     entry->occluded = true;
@@ -639,6 +729,7 @@ void RendererManager::destroyRenderer(Entry *entry) {
     return;
   }
   QObject::disconnect(entry->renderer, nullptr, this, nullptr);
+  if (entry->evictTimer) entry->evictTimer->stop();
   entry->startupTimer->stop();
   entry->renderer->stop();
   delete entry->renderer;
@@ -729,6 +820,10 @@ void RendererManager::removeEntry(const QString &output, const QString &reason,
     entry->startupTimer->stop();
     entry->startupTimer->deleteLater();
   }
+  if (entry->evictTimer) {
+    entry->evictTimer->stop();
+    entry->evictTimer->deleteLater();
+  }
   destroyRenderer(entry);
   bridges_.stop(output);
   auto it = outputsByWallpaperId_.find(entry->spec.id);
@@ -751,13 +846,15 @@ void RendererManager::removeEntry(const QString &output, const QString &reason,
 QJsonObject RendererManager::eventFor(const Entry *entry) const {
   const QString state = entry->safeMode
                             ? QStringLiteral("safe-mode")
-                            : (!entry->renderer
-                                   ? QStringLiteral("restarting")
-                                   : (entry->renderer->waitingForSession()
-                                          ? QStringLiteral("waiting-session")
-                                          : entry->renderer->isRunning()
-                                          ? QStringLiteral("running")
-                                          : QStringLiteral("starting")));
+                            : (entry->gamingEvicted
+                                   ? QStringLiteral("paused")
+                                   : (!entry->renderer
+                                          ? QStringLiteral("restarting")
+                                          : (entry->renderer->waitingForSession()
+                                                 ? QStringLiteral("waiting-session")
+                                                 : entry->renderer->isRunning()
+                                                 ? QStringLiteral("running")
+                                                 : QStringLiteral("starting"))));
   QJsonObject event{{QStringLiteral("id"), entry->spec.id},
                     {QStringLiteral("output"), entry->output},
                     {QStringLiteral("renderer"),
@@ -783,13 +880,23 @@ QJsonObject RendererManager::statusFor(const Entry *entry) const {
   result.insert(QStringLiteral("wallpaperId"), entry->spec.id);
   result.insert(QStringLiteral("fps"), entry->renderer ? entry->renderer->frameRate() : 0.0);
   result.insert(QStringLiteral("pid"), entry->renderer ? entry->renderer->processId() : 0);
-  const QImage currentFrame = lastFrame(entry->output);
-  result.insert(QStringLiteral("hasFrame"), !currentFrame.isNull());
+  // Check FrameBridge sequence atomically instead of calling lastFrame()
+  // (which snapshots and copies 8-32 MiB of pixels on every status.get RPC).
+  const bool hasCurrentFrame =
+      bridges_.hasFrame(entry->output) ||
+      (entry->renderer && !entry->renderer->lastFrame().isNull());
+  result.insert(QStringLiteral("hasFrame"), hasCurrentFrame);
   result.insert(QStringLiteral("fallback"),
                 (entry->renderer && entry->renderer->isFallback()) ||
-                    (!entry->renderer && !currentFrame.isNull()));
+                    (!entry->renderer && !entry->gamingEvicted && hasCurrentFrame));
+  const bool outputCovered = pauseOnCover_ && coveredOutputs_.contains(entry->output);
   result.insert(QStringLiteral("lastBackoffSeconds"), entry->lastBackoffSeconds);
   result.insert(QStringLiteral("gamingPaused"), entry->occluded);
+  result.insert(QStringLiteral("evicted"), entry->gamingEvicted);
+  result.insert(QStringLiteral("covered"), outputCovered);
+  result.insert(QStringLiteral("pauseReason"),
+                gamingActive_ ? QStringLiteral("gaming")
+                              : (outputCovered ? QStringLiteral("covered") : QString()));
   result.insert(QStringLiteral("bridge"), bridges_.statusFor(entry->output));
   return result;
 }
@@ -863,4 +970,14 @@ int RendererManager::scaledDelayMs(int seconds) {
                                ? scale
                                : 1.0;
   return qMax(1, qRound(static_cast<double>(seconds * 1000) * effective));
+}
+
+int RendererManager::sceneGamingEvictDelayMs() {
+  bool ok = false;
+  const int overrideMs =
+      qEnvironmentVariable("ANISPAPER_SCENE_GAMING_EVICT_MS").toInt(&ok);
+  if (ok && overrideMs >= 0 && overrideMs <= 600000) {
+    return overrideMs;
+  }
+  return 8000;
 }

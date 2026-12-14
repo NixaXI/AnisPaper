@@ -67,7 +67,7 @@ AnisPaper Frame → KDE Plasma
 | Multi-monitor | Working |
 | Steam library discovery | Working |
 | Wallpaper Engine **Scene** | Working (experimental) |
-| **Video** (mpv, isolated) | Working |
+| **Video** (native FFmpeg/VA-API, isolated) | Working |
 | **Web** on the desktop | Broken — catalog-only, see [known issues](docs/known-issues.md) |
 | Packaged installer / AppImage | In progress |
 | Gaming Mode | Rough — see [open issues](https://github.com/NixaXI/AnisPaper/issues) |
@@ -117,7 +117,7 @@ sudo pacman -S --needed \
   base-devel cmake pkgconf \
   qt6-base qt6-declarative qt6-webengine \
   kauth wayland \
-  mpv libjpeg-turbo \
+  mpv libva libjpeg-turbo \
   mesa glew freeglut \
   sdl2 lz4 ffmpeg libpulse freetype2 dbus \
   libx11 libxrandr libxinerama libxcursor libxi libxxf86vm
@@ -139,11 +139,11 @@ Other distros: use CMake’s missing-package errors as the source of truth for p
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now anispaper.service
+systemctl --user enable --now app-org.anispaper.ui.service
 systemctl --user status anispaper.service
 ```
 
-Logs:
+The user unit is named `app-org.anispaper.ui.service` (with `Alias=anispaper.service`) so KDE Plasma System Monitor groups `anis-paperd` and its renderer engines under **AnisPaper** with the `anis-star` icon. Logs:
 
 ```bash
 journalctl --user -u anispaper.service -f
@@ -205,13 +205,18 @@ Help wanted especially around: more GPUs, Scene compatibility reports, packaging
 ## Uninstall
 
 ```bash
-systemctl --user disable --now anispaper.service
+systemctl --user disable --now app-org.anispaper.ui.service 2>/dev/null || true
+systemctl --user disable --now anispaper.service 2>/dev/null || true
 
 rm -f ~/.local/bin/anis-paperd \
+      ~/.local/bin/anis-paper-video-engine \
+      ~/.local/bin/anis-paper-web-engine \
       ~/.local/bin/anis-paper-scene-engine \
+      ~/.local/bin/anis-paper-ui \
       ~/.local/bin/anispaper-plasma-output-map
 rm -rf ~/.local/share/plasma/wallpapers/org.anispaper.frame
-rm -f ~/.local/share/systemd/user/anispaper.service
+rm -f ~/.local/share/systemd/user/app-org.anispaper.ui.service \
+      ~/.local/share/systemd/user/anispaper.service
 rm -rf ~/.local/libexec/anispaper ~/.local/share/anispaper
 
 systemctl --user daemon-reload

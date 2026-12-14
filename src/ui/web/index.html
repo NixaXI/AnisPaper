@@ -850,6 +850,10 @@ body.lib-open .stage-art{visibility:hidden;pointer-events:none}
       <button class="knob" id="knobGame"><i></i></button>
     </div>
     <div class="tog">
+      <div><div class="lb">Pause covered monitors</div><div class="ds">Pause each screen while a maximized, tiled, or fullscreen window hides it</div></div>
+      <button class="knob on" id="knobCover"><i></i></button>
+    </div>
+    <div class="tog">
       <div><div class="lb">Curtain on idle</div><div class="ds">Drop veil after 20 minutes</div></div>
       <button class="knob" id="knobIdle"><i></i></button>
     </div>
@@ -1314,6 +1318,15 @@ function setGaming(on){
   paintGamingPref(on);
   if(window.anisOnGaming) window.anisOnGaming(on);
 }
+function paintCoverPref(on){
+  state.pauseOnCover=!!on;
+  const knob=$("#knobCover");
+  if(knob) knob.classList.toggle("on",!!on);
+}
+function setCover(on){
+  paintCoverPref(on);
+  if(window.anisOnCover) window.anisOnCover(!!on);
+}
 let blacklistTimer=null;
 function paintBlacklist(list){
   const input=$("#gamingBlacklist");
@@ -1646,6 +1659,8 @@ $("#atmo").onclick=()=>setAtmo(!state.atmo);
 $("#gaming").onclick=()=>setGaming(!state.gaming);
 $("#knobAtmo").onclick=()=>setAtmo(!state.atmo);
 $("#knobGame").onclick=()=>setGaming(!state.gaming);
+const knobCover=$("#knobCover");
+if(knobCover) knobCover.onclick=()=>setCover(!(state.pauseOnCover!==false));
 $("#props").onclick=()=>{
   const sheet=$("#propsSheet");
   if(!sheet) return;
@@ -1735,7 +1750,7 @@ select("ss");
 window.anis = {
   catalog, workshop, state, $, $$,
   renderStrip, select, toast, thumb,
-  setOut, setAtmo, setGaming, paintGamingPref, paintGamingActive, setVol, setFps, setMeasuredFps, shortOut,
+  setOut, setAtmo, setGaming, paintGamingPref, paintGamingActive, paintCoverPref, setVol, setFps, setMeasuredFps, shortOut,
   renderWorkshop, renderLibrary, openSearch, closeSearch, paintGrid, ratingsCsv, renderProps,
   paintBlacklist, markLive,
   get selectedId(){ return state.selected; },

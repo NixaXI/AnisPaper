@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VIDEO = (ROOT / "src/renderers/video_renderer.cpp").read_text(encoding="utf-8")
+VIDEO = (ROOT / "src/video_engine/main.cpp").read_text(encoding="utf-8")
 WEB = (ROOT / "src/renderers/web_renderer.cpp").read_text(encoding="utf-8")
 SCENE = (ROOT / "src/scene_engine/main.cpp").read_text(encoding="utf-8")
 ISOLATED = (ROOT / "src/renderers/isolated_renderer.cpp").read_text(encoding="utf-8")
@@ -23,10 +23,10 @@ def require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-require('setOption("audio", "no")' not in VIDEO,
-        "video renderer still hard-mutes libmpv")
-require('setOption("audio", "auto")' in VIDEO,
-        "video renderer does not explicitly enable libmpv audio")
+require('pa_simple_new' in VIDEO and 'ensureAudioReady' in VIDEO,
+        "video engine does not support audio playback")
+require('\\"configure\\"' in VIDEO and '\\"volume\\"' in VIDEO and '\\"fps\\"' in VIDEO,
+        "video engine does not handle live configure volume/fps commands")
 require('"--silent"' not in SCENE,
         "scene child still passes the upstream --silent flag")
 require('"--volume"' in ISOLATED,

@@ -1,8 +1,8 @@
 {
     "KPackageStructure": "KWin/Script",
     "KPlugin": {
-        "Description": "Reports fullscreen/maximized windows to the AnisPaper daemon so wallpapers can pause",
-        "Description[es]": "Informa al servicio de AnisPaper cuando hay ventanas en pantalla completa para pausar los fondos",
+        "Description": "Reports outputs covered by fullscreen, maximized, or tiled windows to the AnisPaper daemon so wallpapers pause per monitor",
+        "Description[es]": "Informa al servicio de AnisPaper qué monitores están tapados por ventanas maximizadas o en pantalla completa para pausar cada fondo",
         "Icon": "preferences-desktop-wallpaper",
         "Id": "anispaper-fullscreen",
         "License": "GPL-3.0-or-later",

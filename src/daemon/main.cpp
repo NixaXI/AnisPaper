@@ -11,7 +11,11 @@
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusError>
+#include <QDBusInterface>
+#include <QDBusReply>
+#include <QDBusServiceWatcher>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -35,6 +39,7 @@
 #include <QHash>
 
 #include <fcntl.h>
+#include <malloc.h>
 #include <signal.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
@@ -125,7 +130,11 @@ void removeStaleSceneTransports() {
     const QByteArray command = cmdline.open(QIODevice::ReadOnly)
                                    ? cmdline.read(4096)
                                    : QByteArray();
-    if (command.contains("anis-paper-scene-engine")) continue;
+    if (command.contains("anis-paper-scene-engine") ||
+        command.contains("anis-paper-video-engine") ||
+        command.contains("anis-paper-web-engine")) {
+      continue;
+    }
     const QByteArray nativeName = (QStringLiteral("/") + name).toLocal8Bit();
     if (::shm_unlink(nativeName.constData()) == 0) {
       qInfo().noquote() << "removed stale scene transport" << nativeName
@@ -169,6 +178,7 @@ struct Settings {
   // Capped at 64 entries of 128 chars; patterns shorter than 2 chars are
   // dropped because they would match nearly every process.
   QStringList gamingBlacklist;
+  bool pauseOnCover=true;
   bool corrupt=false;
 };
 bool validGamingMode(const QString &value) {
@@ -203,6 +213,7 @@ QJsonObject asJson(const Settings&s) {
           {"retryQuota",s.retryQuota},
           {"gamingMode",s.gamingMode},
           {"gamingBlacklist",blacklist},
+          {"pauseOnCover",s.pauseOnCover},
           {"wallpaper", QJsonObject{{"scaleMode", s.wallpaperScaleMode}}}};
 }
 
@@ -212,7 +223,7 @@ class SettingsStore {
     Settings s; QFile f(settingsPath()); if(!f.exists()) return s;
     if(!f.open(QIODevice::ReadOnly) || f.size()>5*1024*1024) return bad("settings unreadable or oversized");
     QJsonParseError e; auto d=QJsonDocument::fromJson(f.readAll(),&e); if(e.error!=QJsonParseError::NoError || !d.isObject()) return bad("settings corrupt: "+e.errorString());
-    auto o=d.object(); const QSet<QString> known{"customFolders","favorites","fpsCap","defaultVolume","retryQuota","gamingMode","gamingBlacklist","wallpaper"}; for(auto it=o.begin();it!=o.end();++it) if(!known.contains(it.key())) return bad("settings has unknown fields");
+    auto o=d.object(); const QSet<QString> known{"customFolders","favorites","fpsCap","defaultVolume","retryQuota","gamingMode","gamingBlacklist","pauseOnCover","wallpaper"}; for(auto it=o.begin();it!=o.end();++it) if(!known.contains(it.key())) return bad("settings has unknown fields");
     if(!o.value("customFolders").isArray() || !integerJson(o.value("fpsCap"),1,240) || !o.value("defaultVolume").isDouble() || o.value("defaultVolume").toDouble()<0 || o.value("defaultVolume").toDouble()>1 || !integerJson(o.value("retryQuota"),0,10)) return bad("settings values invalid");
     if (o.contains("favorites") && !o.value("favorites").isArray()) return bad("settings favorites invalid");
     if (o.contains("gamingMode") &&
@@ -223,6 +234,10 @@ class SettingsStore {
       if (!parseGamingBlacklist(o.value("gamingBlacklist"), &patterns))
         return bad("settings gamingBlacklist invalid");
       s.gamingBlacklist = patterns;
+    }
+    if (o.contains("pauseOnCover")) {
+      if (!o.value("pauseOnCover").isBool()) return bad("settings pauseOnCover invalid");
+      s.pauseOnCover = o.value("pauseOnCover").toBool();
     }
     if (o.contains("wallpaper")) {
       const auto wallpaper=o.value("wallpaper");
@@ -637,6 +652,18 @@ class GamingDbusAdaptor : public QObject {
     renderers_->setCoveredOutputs(outputs);
   }
 
+  // KWin's QJSEngine callDBus marshals JS arrays as QVariantList (av) rather
+  // than QStringList (as), which does not match the slot above.  Accepting a
+  // comma-separated string keeps the wire signature an unambiguous D-Bus "s".
+  void setCoveredOutputsCsv(const QString &outputsCsv) {
+    QStringList outputs;
+    for (const QString &part : outputsCsv.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+      const QString trimmed = part.trimmed();
+      if (!trimmed.isEmpty() && !outputs.contains(trimmed)) outputs << trimmed;
+    }
+    setCoveredOutputs(outputs);
+  }
+
  private:
   RendererManager *renderers_ = nullptr;
 };
@@ -687,13 +714,16 @@ class Daemon : public QObject {
     settings_ = store_.load();
     renderers_->setGamingMode(settings_.gamingMode);
     renderers_->setGamingBlacklist(settings_.gamingBlacklist);
+    renderers_->setPauseOnCover(settings_.pauseOnCover);
     savedWallpapers_ = loadWallpaperState(&savedWallpaperIdentities_);
     propertyOverrides_ = loadWallpaperProperties();
     registerGamingBus();
+    QTimer::singleShot(0, this, [this] { syncKwinOcclusionScript(); });
     refreshAsync();
   }
 
   ~Daemon() {
+    unloadKwinOcclusionScript();
     // Disconnect callbacks first: a shutdown abort must not run the normal
     // disconnected lambda after the Client record has been reclaimed.
     for (auto *client : clients_) {
@@ -799,7 +829,84 @@ class Daemon : public QObject {
           << bus.lastError().message();
       return;
     }
+    gamingBusOwned_ = true;
     qInfo().noquote() << "ANISPAPER_GAMING_BUS ready on org.anispaper.Daemon /Gaming";
+    if (!kwinWatcher_) {
+      kwinWatcher_ = new QDBusServiceWatcher(
+          QStringLiteral("org.kde.KWin"), bus,
+          QDBusServiceWatcher::WatchForRegistration, this);
+      connect(kwinWatcher_, &QDBusServiceWatcher::serviceRegistered, this,
+              [this](const QString &) { syncKwinOcclusionScript(); });
+    }
+  }
+
+  static QString findKwinOcclusionScriptPath() {
+    const QString rel = QStringLiteral("kwin/scripts/anispaper-fullscreen/contents/code/main.js");
+    const QString located = QStandardPaths::locate(QStandardPaths::GenericDataLocation, rel);
+    if (!located.isEmpty() && QFileInfo::exists(located)) return located;
+#ifdef ANISPAPER_INSTALL_DATA_DIR
+    const QString installed = QStringLiteral(ANISPAPER_INSTALL_DATA_DIR "/") + rel;
+    if (QFileInfo::exists(installed)) return installed;
+#endif
+    const QString local = QDir::homePath() + QStringLiteral("/.local/share/") + rel;
+    if (QFileInfo::exists(local)) return local;
+    return {};
+  }
+
+  void unloadKwinOcclusionScript() {
+    if (!gamingBusOwned_ || graphicalSessionType() != QStringLiteral("wayland")) return;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected() || !bus.interface() ||
+        !bus.interface()->isServiceRegistered(QStringLiteral("org.kde.KWin"))) {
+      return;
+    }
+    QDBusInterface scripting(QStringLiteral("org.kde.KWin"), QStringLiteral("/Scripting"),
+                             QStringLiteral("org.kde.kwin.Scripting"), bus);
+    if (!scripting.isValid()) return;
+    scripting.call(QStringLiteral("unloadScript"), QStringLiteral("anispaper-fullscreen"));
+  }
+
+  void syncKwinOcclusionScript() {
+    if (!gamingBusOwned_ || graphicalSessionType() != QStringLiteral("wayland")) return;
+    if (!settings_.pauseOnCover) {
+      unloadKwinOcclusionScript();
+      renderers_->setCoveredOutputs({});
+      return;
+    }
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected() || !bus.interface() ||
+        !bus.interface()->isServiceRegistered(QStringLiteral("org.kde.KWin"))) {
+      return;
+    }
+    const QString scriptPath = findKwinOcclusionScriptPath();
+    if (scriptPath.isEmpty()) {
+      qInfo().noquote() << "ANISPAPER_OCCLUSION KWin script not installed; skipping auto-load";
+      return;
+    }
+    QDBusInterface scripting(QStringLiteral("org.kde.KWin"), QStringLiteral("/Scripting"),
+                             QStringLiteral("org.kde.kwin.Scripting"), bus);
+    if (!scripting.isValid()) return;
+    // Always reload so daemon restarts receive an immediate covered-outputs
+    // snapshot and pick up any newly installed version of main.js.
+    scripting.call(QStringLiteral("unloadScript"), QStringLiteral("anispaper-fullscreen"));
+    const QDBusReply<int> loaded = scripting.call(
+        QStringLiteral("loadScript"), scriptPath, QStringLiteral("anispaper-fullscreen"));
+    if (!loaded.isValid() || loaded.value() < 0) {
+      qWarning().noquote() << "ANISPAPER_OCCLUSION could not load KWin script"
+                           << scriptPath << loaded.error().message();
+      return;
+    }
+    QDBusInterface scriptObject(
+        QStringLiteral("org.kde.KWin"),
+        QStringLiteral("/Scripting/Script%1").arg(loaded.value()),
+        QStringLiteral("org.kde.kwin.Script"), bus);
+    if (!scriptObject.isValid()) {
+      qWarning().noquote() << "ANISPAPER_OCCLUSION could not bind KWin script object"
+                           << loaded.value();
+      return;
+    }
+    scriptObject.call(QStringLiteral("run"));
+    qInfo().noquote() << "ANISPAPER_OCCLUSION KWin script active from" << scriptPath;
   }
 
   void applyScan(ScanResult result) {
@@ -1192,6 +1299,8 @@ class Daemon : public QObject {
             {"renderers", renderStatus.value("outputs")},
             {"gaming", QJsonObject{{"mode", renderStatus.value("gamingMode")},
                                     {"active", renderStatus.value("gamingActive")}}},
+            {"occlusion", QJsonObject{{"enabled", renderStatus.value("pauseOnCover")},
+                                       {"coveredOutputs", renderStatus.value("coveredOutputs")}}},
             {"watchdog", renderStatus.value("watchdog")},
             {"socket", QJsonObject{{"path", socketPath()},
                                     {"connections", clients_.size()}}}};
@@ -1315,7 +1424,7 @@ class Daemon : public QObject {
         if (it.key() != "favorites" && it.key() != "fpsCap" && it.key() != "defaultVolume" &&
             it.key() != "retryQuota" && it.key() != "wallpaper.scaleMode" &&
             it.key() != "wallpaper" && it.key() != "gamingMode" &&
-            it.key() != "gamingBlacklist") {
+            it.key() != "gamingBlacklist" && it.key() != "pauseOnCover") {
           fail(-32602, "unknown or immutable setting");
           return;
         }
@@ -1388,6 +1497,13 @@ class Daemon : public QObject {
         }
         next.gamingBlacklist = patterns;
       }
+      if (patch.contains("pauseOnCover")) {
+        if (!patch.value("pauseOnCover").isBool()) {
+          fail(-32602, "pauseOnCover must be a boolean");
+          return;
+        }
+        next.pauseOnCover = patch.value("pauseOnCover").toBool();
+      }
       if (patch.contains("wallpaper.scaleMode") || patch.contains("wallpaper")) {
         QJsonValue mode;
         if (patch.contains("wallpaper.scaleMode")) {
@@ -1412,10 +1528,13 @@ class Daemon : public QObject {
         fail(-32603, "settings write failed: " + saveError);
         return;
       }
+      const bool coverChanged = settings_.pauseOnCover != next.pauseOnCover;
       settings_ = next;
       settings_.corrupt = false;
       renderers_->setGamingMode(settings_.gamingMode);
       renderers_->setGamingBlacklist(settings_.gamingBlacklist);
+      renderers_->setPauseOnCover(settings_.pauseOnCover);
+      if (coverChanged) syncKwinOcclusionScript();
       renderers_->setPlaybackOptions(qBound(1, settings_.fpsCap, 60),
                                      settings_.defaultVolume);
       reply(asJson(settings_));
@@ -1885,6 +2004,8 @@ class Daemon : public QObject {
   QThreadPool pool_;
   RendererManager *renderers_ = nullptr;
   GamingDbusAdaptor *gamingAdaptor_ = nullptr;
+  QDBusServiceWatcher *kwinWatcher_ = nullptr;
+  bool gamingBusOwned_ = false;
   QHash<QString, QProcess *> steamInstalls_;
   bool scanning_ = false;
   bool queuedRefresh_ = false;
@@ -1899,6 +2020,9 @@ int main(int argc, char **argv) {
   if (isRendererChildInvocation(argc, argv)) {
     return runRendererChild(argc, argv);
   }
+  ::mallopt(M_ARENA_MAX, 2);
+  ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+  ::mallopt(M_TRIM_THRESHOLD, 256 * 1024);
 
   int shutdownPipe[2] = {-1, -1};
   if (::pipe2(shutdownPipe, O_CLOEXEC | O_NONBLOCK) != 0) {

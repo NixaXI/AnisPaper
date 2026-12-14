@@ -1,10 +1,11 @@
 [Unit]
-Description=AnisPaper renderer daemon
+Description=AnisPaper
 After=graphical-session-pre.target
 PartOf=graphical-session.target
 
 [Service]
 Type=simple
+Slice=app.slice
 Environment=XDG_RUNTIME_DIR=%t
 ExecStart=@CMAKE_INSTALL_PREFIX@/libexec/anispaper/anis-paperd-session-wrapper @CMAKE_INSTALL_PREFIX@/bin/anis-paperd
 Restart=on-failure
@@ -12,3 +13,4 @@ RestartSec=2
 
 [Install]
 WantedBy=graphical-session.target
+Alias=anispaper.service
