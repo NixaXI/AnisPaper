@@ -379,8 +379,11 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     this->m_sceneCenter
 	= glm::vec3 ((this->m_pos.x + this->m_pos.z) / 2.0f, (this->m_pos.y + this->m_pos.w) / 2.0f, 0.0f);
 
-    this->m_modelViewProjectionScreen
-	= this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt ();
+    const bool screenSpaceOverlay = this->getImage ().model->fullscreen || this->getImage ().id == -1;
+    const glm::mat4& projection = screenSpaceOverlay
+	? this->getScene ().getCamera ().getUnzoomedProjection ()
+	: this->getScene ().getCamera ().getProjection ();
+    this->m_modelViewProjectionScreen = projection * this->getScene ().getCamera ().getLookAt ();
 
     if (this->getImage ().model->passthrough) {
 	this->m_modelViewProjectionCopy = this->m_modelViewProjectionScreen;
@@ -1109,11 +1112,14 @@ void CImage::updateScreenSpacePosition () {
 	rotModel = glm::translate (rotModel, -this->m_sceneCenter);
     }
 
-    glm::mat4 mvp
-	= this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt () * rotModel;
+    const bool screenSpaceOverlay = this->getImage ().model->fullscreen || this->getImage ().id == -1;
+    const glm::mat4& projection = screenSpaceOverlay
+	? this->getScene ().getCamera ().getUnzoomedProjection ()
+	: this->getScene ().getCamera ().getProjection ();
+    glm::mat4 mvp = projection * this->getScene ().getCamera ().getLookAt () * rotModel;
 
     // Apply parallax displacement if enabled
-    if (this->getScene ().getScene ().camera.parallax.enabled
+    if (this->getScene ().getScene ().camera.parallax.enabled->value->getBool ()
 	&& !this->getScene ().getContext ().getApp ().getContext ().settings.mouse.disableparallax) {
 	const double parallaxAmount = this->getScene ().getScene ().camera.parallax.amount->value->getFloat ();
 	const glm::vec2 depth = this->getImage ().parallaxDepth->value->getVec2 ();

@@ -8,8 +8,18 @@ using namespace WallpaperEngine::Input::Drivers;
 GLFWMouseInput::GLFWMouseInput (const Render::Drivers::GLFWOpenGLDriver& driver) : m_driver (driver) { }
 
 void GLFWMouseInput::update () {
-    if (!this->m_driver.getApp ().getContext ().settings.mouse.enabled) {
-	this->m_reportedPosition = { 0, 0 };
+    const glm::ivec2 framebufferSize = this->m_driver.getFramebufferSize ();
+    const auto& settings = this->m_driver.getApp ().getContext ().settings;
+    // In offscreen mode the hidden GLFW window is never mapped, so
+    // glfwGetCursorPos() reports (0, 0) or stale XWayland multi-monitor
+    // coordinates — slamming parallax/mouse shaders hard to a corner/side.
+    // Keep the virtual cursor centered at (0.5, 0.5) when offscreen or
+    // disabled so scenes stay properly framed.
+    if (!settings.mouse.enabled || settings.render.offscreen) {
+	this->m_reportedPosition = {
+	    static_cast<double> (framebufferSize.x) * 0.5,
+	    static_cast<double> (framebufferSize.y) * 0.5,
+	};
 	return;
     }
 
@@ -23,7 +33,6 @@ void GLFWMouseInput::update () {
     glfwGetCursorPos (this->m_driver.getWindow (), &this->m_mousePosition.x, &this->m_mousePosition.y);
 
     // Convert from GLFW coordinate system (Y=0 at top) to OpenGL coordinate system (Y=0 at bottom)
-    const glm::ivec2 framebufferSize = this->m_driver.getFramebufferSize ();
     this->m_mousePosition.y = static_cast<double> (framebufferSize.y) - this->m_mousePosition.y;
 
     // interpolate to the new position

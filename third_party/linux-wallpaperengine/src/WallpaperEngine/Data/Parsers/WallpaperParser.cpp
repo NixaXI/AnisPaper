@@ -46,6 +46,7 @@ SceneUniquePtr WallpaperParser::parseScene (const JSON& file, Project& project) 
             .camera = {
                 .fade = general.user ("camerafade", properties, false),
                 .preview = general.optional ("camerapreview", false),
+                .zoom = general.user ("zoom", properties, 1.0f),
                 .bloom = {
                     .enabled = general.user ("bloom", properties, false),
                     .strength = general.user ("bloomstrength", properties, 0.0f),

@@ -25,11 +25,13 @@ public:
     [[nodiscard]] const glm::vec3& getEye () const;
     [[nodiscard]] const glm::vec3& getUp () const;
     [[nodiscard]] const glm::mat4& getProjection () const;
+    [[nodiscard]] const glm::mat4& getUnzoomedProjection () const;
     [[nodiscard]] const glm::mat4& getLookAt () const;
     [[nodiscard]] Wallpapers::CScene& getScene () const;
     [[nodiscard]] bool isOrthogonal () const;
     [[nodiscard]] float getWidth () const;
     [[nodiscard]] float getHeight () const;
+    [[nodiscard]] float getZoom () const;
     [[nodiscard]] float getFov () const;
     [[nodiscard]] float getNearZ () const;
     [[nodiscard]] float getFarZ () const;
@@ -39,6 +41,7 @@ private:
     float m_height;
     bool m_isOrthogonal = false;
     glm::mat4 m_projection = {};
+    glm::mat4 m_unzoomedProjection = {};
     glm::mat4 m_lookat = {};
     const SceneData::Camera& m_camera;
     Wallpapers::CScene& m_scene;

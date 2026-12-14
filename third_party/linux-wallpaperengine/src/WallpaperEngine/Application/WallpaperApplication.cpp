@@ -872,10 +872,15 @@ void WallpaperApplication::render () {
 
     if (this->m_isPaused) {
 	usleep (FULLSCREEN_CHECK_WAIT_TIME);
-	if (this->m_fullScreenDetector->anythingFullscreen () && this->m_context.state.general.keepRunning) {
+	const bool stillPaused = this->m_externalPause.load (std::memory_order_acquire)
+	    || this->m_fullScreenDetector->anythingFullscreen ();
+	if (stillPaused && this->m_context.state.general.keepRunning) {
 	    return;
 	}
 	m_renderContext->setPause (false);
+	if (m_audioDriver) {
+	    m_audioDriver->setPause (false);
+	}
 
 	// account for paused duration in playlist timers
 	const auto pausedNow = std::chrono::steady_clock::now ();
@@ -941,12 +946,17 @@ void WallpaperApplication::render () {
 	    }
 	}
 #endif /* DEMOMODE */
-	// check for fullscreen windows and wait until there's none fullscreen
-	if (this->m_fullScreenDetector->anythingFullscreen () && this->m_context.state.general.keepRunning) {
+	// check for fullscreen windows or external daemon pause (Gaming Mode)
+	const bool shouldPause = this->m_externalPause.load (std::memory_order_acquire)
+	    || this->m_fullScreenDetector->anythingFullscreen ();
+	if (shouldPause && this->m_context.state.general.keepRunning) {
 	    this->m_isPaused = true;
 	    this->m_pauseStart = std::chrono::steady_clock::now ();
 
 	    m_renderContext->setPause (true);
+	    if (m_audioDriver) {
+		m_audioDriver->setPause (true);
+	    }
 	    return;
 	}
     }
@@ -1065,6 +1075,10 @@ WallpaperEngine::Render::RenderContext& WallpaperApplication::getRenderContext (
 
 void WallpaperApplication::setFrameCallback (std::function<void (WallpaperApplication&)> callback) {
     this->m_frameCallback = std::move (callback);
+}
+
+void WallpaperApplication::setExternalPause (bool paused) {
+    this->m_externalPause.store (paused, std::memory_order_release);
 }
 
 const WallpaperEngine::Render::Drivers::Output::Output& WallpaperApplication::getOutput () const {

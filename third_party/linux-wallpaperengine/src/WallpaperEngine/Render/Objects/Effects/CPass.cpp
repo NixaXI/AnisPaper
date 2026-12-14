@@ -210,7 +210,7 @@ void CPass::setupRenderTexture () {
     this->bindTextureUnit (0, texture0, animation.currentTexture);
     this->bindTextureOverrides (animation.currentTexture, texture0);
 
-    if (texture0 != nullptr) {
+    if (texture0 != nullptr && texture0->getResolution () != nullptr) {
 	this->m_texture0Resolution = *texture0->getResolution ();
     }
 
@@ -874,7 +874,11 @@ void CPass::setupTextureUniforms () {
     this->addUniform ("g_Texture6", 6);
     this->addUniform ("g_Texture7", 7);
     this->addUniform ("g_TextureReductionScale", 1.0f);
-    this->m_texture0Resolution = *texture->getResolution ();
+    if (texture != nullptr && texture->getResolution () != nullptr) {
+	this->m_texture0Resolution = *texture->getResolution ();
+    } else {
+	this->m_texture0Resolution = glm::vec4 (1.0f, 1.0f, 1.0f, 1.0f);
+    }
     this->addUniform ("g_Texture0Resolution", &this->m_texture0Resolution);
 
     for (const auto& [textureIndex, expectedTexture] : this->m_textures) {
@@ -882,8 +886,14 @@ void CPass::setupTextureUniforms () {
 
 	namestream << "g_Texture" << textureIndex << "Resolution";
 
-	texture = this->resolveTexture (expectedTexture->texture, textureIndex, texture);
-	this->addUniform (namestream.str (), texture->getResolution ());
+	const auto expected = expectedTexture != nullptr ? expectedTexture->texture : nullptr;
+	const auto resolved = this->resolveTexture (expected, textureIndex, texture);
+	if (resolved != nullptr && resolved->getResolution () != nullptr) {
+	    texture = resolved;
+	    this->addUniform (namestream.str (), resolved->getResolution ());
+	} else {
+	    this->addUniform (namestream.str (), &this->m_texture0Resolution);
+	}
     }
 
     this->addUniform ("g_Texture0Resolution", &this->m_texture0Resolution);

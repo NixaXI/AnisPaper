@@ -32,11 +32,11 @@ void WallpaperState::resetUVs () {
 
 // Update Us coordinates for current viewport and projection
 void WallpaperState::updateUs (const int& projectionWidth, const int& projectionHeight) {
-    const float viewportWidth = this->getViewportWidth ();
-    const float viewportHeight = this->getViewportHeight ();
-    const int newWidth = viewportHeight / projectionHeight * projectionWidth;
+    const float viewportWidth = static_cast<float> (this->getViewportWidth ());
+    const float viewportHeight = static_cast<float> (this->getViewportHeight ());
+    const float newWidth = viewportHeight / static_cast<float> (projectionHeight) * static_cast<float> (projectionWidth);
     const float newCenter = newWidth / 2.0f;
-    const float viewportCenter = viewportWidth / 2.0;
+    const float viewportCenter = viewportWidth / 2.0f;
 
     const float left = newCenter - viewportCenter;
     const float right = newCenter + viewportCenter;
@@ -47,11 +47,11 @@ void WallpaperState::updateUs (const int& projectionWidth, const int& projection
 
 // Update Vs coordinates for current viewport and projection
 void WallpaperState::updateVs (const int& projectionWidth, const int& projectionHeight) {
-    const float viewportWidth = this->getViewportWidth ();
-    const float viewportHeight = this->getViewportHeight ();
-    const int newHeight = viewportWidth / projectionWidth * projectionHeight;
+    const float viewportWidth = static_cast<float> (this->getViewportWidth ());
+    const float viewportHeight = static_cast<float> (this->getViewportHeight ());
+    const float newHeight = viewportWidth / static_cast<float> (projectionWidth) * static_cast<float> (projectionHeight);
     const float newCenter = newHeight / 2.0f;
-    const float viewportCenter = viewportHeight / 2.0;
+    const float viewportCenter = viewportHeight / 2.0f;
 
     const float down = newCenter - viewportCenter;
     const float up = newCenter + viewportCenter;
@@ -74,18 +74,22 @@ template <> void WallpaperState::updateTextureUVs<WallpaperState::TextureUVsScal
 
     const int viewportWidth = this->getViewportWidth ();
     const int viewportHeight = this->getViewportHeight ();
-    int projectionWidth = this->getProjectionWidth ();
-    int projectionHeight = this->getProjectionHeight ();
+    const int projectionWidth = this->getProjectionWidth ();
+    const int projectionHeight = this->getProjectionHeight ();
+    if (viewportWidth <= 0 || viewportHeight <= 0 || projectionWidth <= 0 || projectionHeight <= 0) {
+	return;
+    }
 
-    const float m1 = static_cast<float> (viewportWidth) / projectionWidth;
-    const float m2 = static_cast<float> (viewportHeight) / projectionHeight;
-    const float m = std::max (m1, m2);
-    projectionWidth *= m;
-    projectionHeight *= m;
-
-    if (projectionWidth != viewportWidth) {
+    // Compare scale ratios in floating point rather than truncating
+    // int(projectionWidth * m): integer truncation turned 1919.9999 into 1919
+    // (1919 != 1920), triggering updateUs() on the wrong axis and producing
+    // negative UVs / horizontal stretching on scenes like 1694x1500.
+    const float m1 = static_cast<float> (viewportWidth) / static_cast<float> (projectionWidth);
+    const float m2 = static_cast<float> (viewportHeight) / static_cast<float> (projectionHeight);
+    constexpr float kEps = 1e-4f;
+    if (m2 > m1 + kEps) {
 	this->updateUs (projectionWidth, projectionHeight);
-    } else if (projectionHeight != viewportHeight) {
+    } else if (m1 > m2 + kEps) {
 	this->updateVs (projectionWidth, projectionHeight);
     }
 }
@@ -95,18 +99,18 @@ template <> void WallpaperState::updateTextureUVs<WallpaperState::TextureUVsScal
 
     const int viewportWidth = this->getViewportWidth ();
     const int viewportHeight = this->getViewportHeight ();
-    int projectionWidth = this->getProjectionWidth ();
-    int projectionHeight = this->getProjectionHeight ();
+    const int projectionWidth = this->getProjectionWidth ();
+    const int projectionHeight = this->getProjectionHeight ();
+    if (viewportWidth <= 0 || viewportHeight <= 0 || projectionWidth <= 0 || projectionHeight <= 0) {
+	return;
+    }
 
-    const float m1 = static_cast<float> (viewportWidth) / projectionWidth;
-    const float m2 = static_cast<float> (viewportHeight) / projectionHeight;
-    const float m = std::min (m1, m2);
-    projectionWidth *= m;
-    projectionHeight *= m;
-
-    if (projectionWidth != viewportWidth) {
+    const float m1 = static_cast<float> (viewportWidth) / static_cast<float> (projectionWidth);
+    const float m2 = static_cast<float> (viewportHeight) / static_cast<float> (projectionHeight);
+    constexpr float kEps = 1e-4f;
+    if (m1 > m2 + kEps) {
 	this->updateUs (projectionWidth, projectionHeight);
-    } else if (projectionHeight != viewportHeight) {
+    } else if (m2 > m1 + kEps) {
 	this->updateVs (projectionWidth, projectionHeight);
     }
 }

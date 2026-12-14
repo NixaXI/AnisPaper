@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <random>
@@ -72,6 +73,10 @@ public:
      * AnisPaper: callback invoked after every rendered frame (offscreen capture hook)
      */
     void setFrameCallback (std::function<void (WallpaperApplication&)> callback);
+    /**
+     * AnisPaper: pause/resume GPU rendering from daemon Gaming Mode / occlusion
+     */
+    void setExternalPause (bool paused);
     /**
      * Renders a frame
      */
@@ -193,5 +198,7 @@ private:
     GLuint m_destinationFramebuffer = 0;
     /** AnisPaper: offscreen frame capture hook */
     std::function<void (WallpaperApplication&)> m_frameCallback = nullptr;
+    /** AnisPaper: daemon-driven pause (Gaming Mode / occlusion) */
+    std::atomic<bool> m_externalPause { false };
 };
 } // namespace WallpaperEngine::Application

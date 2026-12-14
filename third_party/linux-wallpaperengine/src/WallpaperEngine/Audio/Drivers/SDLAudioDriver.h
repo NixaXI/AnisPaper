@@ -36,6 +36,12 @@ public:
     int addStream (AudioStream* stream) override;
     /** @inheritdoc */
     void removeStream (int streamId) override;
+    /** @inheritdoc */
+    void update () override;
+    /**
+     * Suspends or resumes audio output along with wallpaper pause state.
+     */
+    void setPause (bool paused);
     /**
      * @return All the registered audio streams
      */
@@ -55,14 +61,22 @@ public:
     [[nodiscard]] SDL_mutex* getStreamMutex () const;
 
 private:
+    void syncDeviceState ();
+    void openDevice ();
+    void closeDevice ();
+
     /** The mutex lock used to access the stream list mutex */
-    SDL_mutex* m_streamListMutex;
+    SDL_mutex* m_streamListMutex = nullptr;
     /** The last streamID used */
     int m_lastStreamID = 0;
     /** The device's ID */
-    SDL_AudioDeviceID m_deviceID;
+    SDL_AudioDeviceID m_deviceID = 0;
     /** If the driver is initialized or not */
     bool m_initialized = false;
+    /** Pause state mirrored from WallpaperApplication */
+    bool m_paused = false;
+    /** Avoid retrying/logging every frame if audio device init fails */
+    bool m_openFailed = false;
     /** The sound output configuration */
     SDL_AudioSpec m_audioSpec {};
     /** All the playable steams */

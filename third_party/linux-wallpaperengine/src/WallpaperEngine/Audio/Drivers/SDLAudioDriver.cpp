@@ -79,10 +79,32 @@ SDLAudioDriver::SDLAudioDriver (
 ) : AudioDriver (applicationContext, detector, recorder), m_audioSpec () {
     this->m_streamListMutex = SDL_CreateMutex ();
 
+    // Default output format advertised to AudioStream resamplers even while
+    // the SDL audio device is closed (muted, paused, or silent scenes).
+    this->m_audioSpec.freq = 48000;
+    this->m_audioSpec.format = AUDIO_F32;
+    this->m_audioSpec.channels = 2;
+    this->m_audioSpec.samples = SDL_AUDIO_BUFFER_SIZE;
+}
+
+SDLAudioDriver::~SDLAudioDriver () {
+    this->closeDevice ();
+
+    if (this->m_streamListMutex != nullptr) {
+	SDL_DestroyMutex (this->m_streamListMutex);
+	this->m_streamListMutex = nullptr;
+    }
+}
+
+void SDLAudioDriver::openDevice () {
+    if (this->m_initialized || this->m_openFailed) {
+	return;
+    }
+
     if (SDL_InitSubSystem (SDL_INIT_AUDIO) < 0) {
 	sLog.error ("Cannot initialize SDL audio system, SDL_GetError: ", SDL_GetError ());
 	sLog.error ("Continuing without audio support");
-
+	this->m_openFailed = true;
 	return;
     }
 
@@ -93,44 +115,102 @@ SDLAudioDriver::SDLAudioDriver (
 					  .callback = audio_callback,
 					  .userdata = this };
 
-    this->m_deviceID
-	= SDL_OpenAudioDevice (nullptr, false, &requestedSpec, &this->m_audioSpec, SDL_AUDIO_ALLOW_ANY_CHANGE);
+    SDL_AudioSpec obtainedSpec {};
+    // Keep allowed_changes = 0 so SDL adapts to the fixed 48kHz F32 stereo spec
+    // already configured in existing AudioStream resamplers on lazy open.
+    this->m_deviceID = SDL_OpenAudioDevice (nullptr, false, &requestedSpec, &obtainedSpec, 0);
 
     if (this->m_deviceID == 0) {
 	sLog.error ("SDL_OpenAudioDevice: ", SDL_GetError ());
+	SDL_QuitSubSystem (SDL_INIT_AUDIO);
+	this->m_openFailed = true;
 	return;
     }
 
+    this->m_audioSpec = obtainedSpec;
     SDL_PauseAudioDevice (this->m_deviceID, 0);
-
     this->m_initialized = true;
 }
 
-SDLAudioDriver::~SDLAudioDriver () {
+void SDLAudioDriver::closeDevice () {
     if (!this->m_initialized) {
 	return;
     }
 
     if (this->m_deviceID != 0) {
 	SDL_CloseAudioDevice (this->m_deviceID);
+	this->m_deviceID = 0;
     }
 
     SDL_QuitSubSystem (SDL_INIT_AUDIO);
+    this->m_initialized = false;
+}
+
+void SDLAudioDriver::syncDeviceState () {
+    bool hasStreams = false;
+    if (this->m_streamListMutex != nullptr) {
+	SDL_LockMutex (this->m_streamListMutex);
+	hasStreams = !this->m_streams.empty ();
+	SDL_UnlockMutex (this->m_streamListMutex);
+    } else {
+	hasStreams = !this->m_streams.empty ();
+    }
+
+    const auto& audioState = this->getApplicationContext ().state.audio;
+    const bool wantOpen = !this->m_paused && audioState.enabled && audioState.volume > 0 && hasStreams;
+
+    if (wantOpen) {
+	this->openDevice ();
+    } else {
+	this->m_openFailed = false;
+	this->closeDevice ();
+    }
+}
+
+void SDLAudioDriver::update () {
+    AudioDriver::update ();
+    this->syncDeviceState ();
+}
+
+void SDLAudioDriver::setPause (bool paused) {
+    if (this->m_paused == paused) {
+	return;
+    }
+    this->m_paused = paused;
+    this->syncDeviceState ();
 }
 
 int SDLAudioDriver::addStream (AudioStream* stream) {
     const int newStreamId = this->m_lastStreamID;
     this->m_lastStreamID++;
 
-    SDL_LockMutex (this->m_streamListMutex);
+    if (this->m_streamListMutex != nullptr) {
+	SDL_LockMutex (this->m_streamListMutex);
+    }
 
     this->m_streams.insert_or_assign (newStreamId, new SDLAudioBuffer { stream });
 
-    SDL_UnlockMutex (this->m_streamListMutex);
+    if (this->m_streamListMutex != nullptr) {
+	SDL_UnlockMutex (this->m_streamListMutex);
+    }
 
+    this->syncDeviceState ();
     return newStreamId;
 }
-void SDLAudioDriver::removeStream (int streamId) { this->m_streams.erase (streamId); }
+
+void SDLAudioDriver::removeStream (int streamId) {
+    if (this->m_streamListMutex != nullptr) {
+	SDL_LockMutex (this->m_streamListMutex);
+    }
+
+    this->m_streams.erase (streamId);
+
+    if (this->m_streamListMutex != nullptr) {
+	SDL_UnlockMutex (this->m_streamListMutex);
+    }
+
+    this->syncDeviceState ();
+}
 
 const std::map<int, SDLAudioBuffer*>& SDLAudioDriver::getStreams () { return this->m_streams; }
 

@@ -51,6 +51,8 @@ struct SceneData {
 	UserSettingUniquePtr fade;
 	/** Used by the software to allow the users to preview the background or not? */
 	bool preview;
+	/** Orthographic camera zoom factor (default 1.0) */
+	UserSettingUniquePtr zoom;
 
 	/**
 	 * Bloom effect configuration
