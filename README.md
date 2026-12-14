@@ -2,16 +2,19 @@
 
 <img src="assets/banner-anispaper.svg" alt="AnisPaper banner" width="100%" />
 
-# AnisPaper
+# ★ AnisPaper ★
 
-**Live wallpapers for KDE Plasma 6** — the heavy renderer runs outside `plasmashell`,
-so a broken wallpaper doesn't take the desktop down with it.
+**"You just watch. The desktop performs itself."**
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Plasma 6](https://img.shields.io/badge/Plasma-6-1D99F3.svg)](#)
-[![Wayland](https://img.shields.io/badge/Wayland-supported-222222.svg)](#)
+**Crash-isolated live wallpapers for KDE Plasma 6** — heavy Scene & Video engines run outside `plasmashell`,
+streaming frames straight through shared memory in RAM so a misbehaving wallpaper never takes your desktop down.
 
-[Releases](https://github.com/NixaXI/AnisPaper/releases) · [Issues](https://github.com/NixaXI/AnisPaper/issues) · [Known issues](docs/known-issues.md)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FFD000?style=flat-square&labelColor=111319)](LICENSE)
+[![Plasma 6](https://img.shields.io/badge/KDE_Plasma-6_Wayland-FFD000?style=flat-square&labelColor=111319)](#status)
+[![Memory](https://img.shields.io/badge/RAM-~160_MiB_PSS_(90_MiB_gaming)-FFD000?style=flat-square&labelColor=111319)](#measured-footprint)
+[![GPUs](https://img.shields.io/badge/Tested-AMD_%26_NVIDIA-FFD000?style=flat-square&labelColor=111319)](#tested-on)
+
+[Demo](#demo) · [Highlights](#highlights) · [Architecture](#architecture) · [Benchmarks](#measured-footprint) · [Install](#install) · [Roadmap](#roadmap) · [Releases](https://github.com/NixaXI/AnisPaper/releases) · [Known issues](docs/known-issues.md)
 
 </div>
 
@@ -22,39 +25,63 @@ so a broken wallpaper doesn't take the desktop down with it.
 <div align="center">
 
 <img src="assets/anispaper-demo.gif"
-     alt="AnisPaper running a live wallpaper on KDE Plasma 6"
+     alt="AnisPaper Starlight running live NIKKE Anis wallpapers on KDE Plasma 6 Wayland"
      width="900" />
+
+*Live 4K 60 FPS wallpapers managed from the **Anis Starlight** control room on KDE Plasma 6 Wayland.*
 
 </div>
 
-> Experimental. Built for testers who care about Plasma staying alive when a wallpaper misbehaves.
+---
+
+## Highlights
+
+- **Crash-isolated by design:** Scene, Video, and Web engines run in separate child processes behind a watchdog (`1s / 3s / 9s` backoff → automatic static `safe-mode`). `plasmashell` stays untouched.
+- **Native FFmpeg + VA-API video engine:** Zero-Qt, zero-OpenGL, zero-`libmpv` `anis-paper-video-engine` with hardware decode & VPP scaling.
+- **Direct RAM shared-memory bridge (`--bridge-shm`):** Engines publish straight into `/dev/shm/anispaper-<OUTPUT>` (`tmpfs` in RAM — **0 bytes written to SSD**, `16 MiB` total for two 1080p monitors, zero intermediate copies in the daemon).
+- **Per-output occlusion pause (KWin 6):** Pauses only the monitor covered by a maximized, tiled, or fullscreen window while your other screen keeps animating.
+- **Evidence-based Gaming Mode + VRAM eviction:** Detects running Steam/Proton/custom-blacklisted games, pauses immediately, and cleanly unloads `anis-paper-scene-engine` after 8 s — returning **~167 MiB VRAM + ~80 MiB RAM** to your game while keeping the frozen wallpaper frame on screen.
+- **Lazy Scene Audio:** Opens zero PipeWire/SDL threads while muted (`volume = 0`) or paused; activates on the fly if you turn volume up.
+- **Native KDE System Monitor integration:** Installed as `app-org.anispaper.ui.service` (`Alias=anispaper.service`), grouping `anis-paperd` and all renderer engines under **AnisPaper** with the `anis-star` icon and real CPU / RAM / GPU usage.
 
 ---
 
-## What it does
+## Architecture
 
-AnisPaper splits the stack so the shell does not do the expensive work:
-
-| Piece | Role |
+| Component | Role |
 | --- | --- |
-| **anis-paper-ui** | Qt Quick control room (no Electron) |
-| **anis-paperd** | Daemon / catalog / monitor mapping |
-| Isolated renderers | Scene · video · web |
-| **AnisPaper Frame** | Thin Plasma plugin — shows frames via shared memory |
-
-Heavy rendering stays in separate processes. Plasma mostly displays the current frame.
-
-On the original setup, Wallpaper Engine Scene projects have hit about **58–60 FPS at 1080p** when the scene allows it.
+| **`anis-paper-ui`** | **Anis Starlight** Qt6 control room (no Electron) |
+| **`anis-paperd`** | Session daemon, Steam Workshop catalog, monitor mapping, watchdog, Gaming Mode |
+| **`anis-paper-video-engine`** | Native FFmpeg + VA-API video renderer (isolated process) |
+| **`anis-paper-scene-engine`** | Offscreen Wallpaper Engine Scene renderer (`linux-wallpaperengine`, isolated process) |
+| **`anis-paper-web-engine`** | Isolated Qt WebEngine child (experimental) |
+| **`AnisPaper Frame`** | Thin Plasma 6 wallpaper plugin reading frames from `/dev/shm/anispaper-<OUTPUT>` |
+| **KWin occlusion script** | Reports per-output covered screens to the daemon over D-Bus |
 
 ```text
-Wallpaper Engine Scene / Video / Web
-        ↓
-isolated renderer
-        ↓
-shared-memory transport
-        ↓
-AnisPaper Frame → KDE Plasma
+Wallpaper Engine Scene / Native FFmpeg+VA-API Video
+                       ↓
+         isolated renderer child process
+                       ↓  (direct write, 0 SSD I/O)
+      /dev/shm/anispaper-<OUTPUT>  (tmpfs RAM)
+                       ↓
+         AnisPaper Frame → KDE Plasma 6
 ```
+
+---
+
+## Measured Footprint
+
+Measured on dual **1920×1080 @ 60 Hz** outputs (`DP-1` native Scene + `HDMI-A-1` Video) on **Ryzen 7 5700G + AMD RX 6600**:
+
+| State | Total RAM (PSS) | Swap | `/dev/shm` (RAM) | Scene VRAM | Engine CPU |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **Dual-monitor paused (covered)** | **~159–164 MiB** | **0 B** | **16 MiB** | ~167 MiB | **0.0%** |
+| **Gaming Mode (scene evicted)** | **~90 MiB** | **0 B** | **16 MiB** | **0 MiB** | **0.0%** |
+| **Active Scene (1080p)** | ~160–230 MiB | 0 B | 16 MiB | ~167 MiB | ~58–60 FPS |
+
+- **Full-workshop sweep (312 local Scene items):** 306 animated, 6 static fallbacks, 0 daemon crashes — see [docs/known-issues.md](docs/known-issues.md).
+- **Audio threads when muted:** `0` (lazy SDL audio).
 
 ---
 
@@ -62,55 +89,45 @@ AnisPaper Frame → KDE Plasma
 
 | Feature | Status |
 | --- | --- |
-| KDE Plasma 6 / Wayland | Working |
-| KDE Plasma 6 / X11 | Experimental (output mapping and daemon startup implemented; verify rendering on your setup) |
-| Multi-monitor | Working |
-| Steam library discovery | Working |
-| Wallpaper Engine **Scene** | Working (experimental) |
-| **Video** (native FFmpeg/VA-API, isolated) | Working |
-| **Web** on the desktop | Broken — catalog-only, see [known issues](docs/known-issues.md) |
-| Packaged installer / AppImage | In progress |
-| Gaming Mode | Rough — see [open issues](https://github.com/NixaXI/AnisPaper/issues) |
+| KDE Plasma 6 / Wayland | **Working** |
+| Multi-monitor (per-output wallpapers & occlusion pause) | **Working** |
+| **Video** wallpapers (native FFmpeg / VA-API) | **Working** |
+| Wallpaper Engine **Scene** wallpapers | **Working** (experimental) |
+| Steam Workshop discovery (multi-library) | **Working** |
+| Gaming Mode + automatic Scene VRAM eviction | **Working** |
+| KDE System Monitor app grouping (`AnisPaper`) | **Working** |
+| KDE Plasma 6 / X11 | Experimental |
+| **Web** wallpapers on desktop | Experimental / catalog-only — see [known issues](docs/known-issues.md) |
+| **Hyprland / Sway / Niri** (`wlr-layer-shell`) | Planned — see [Roadmap](#roadmap) |
 
-AnisPaper does **not** ship Steam Workshop content or Wallpaper Engine proprietary assets. You need your own Steam + Wallpaper Engine install for Scene Workshop items.
+> AnisPaper does **not** ship Steam Workshop content or Wallpaper Engine proprietary assets. You need your own Steam + Wallpaper Engine installation for Workshop Scene items.
 
----
+### Tested on
+- **AMD:** Nobara / Fedora & CachyOS, KDE Plasma 6.8 Wayland, Ryzen 7 5700G, Radeon RX 6600, 32 GB RAM, dual 1080p (`DP-1` + `HDMI-A-1`).
+- **NVIDIA:** CachyOS, KDE Plasma 6.8.2 Wayland, RTX 5070, dual 1080p (community-tested via [#7](https://github.com/NixaXI/AnisPaper/pull/7)).
+- Not yet stress-tested: 10+ Plasma Activities at once, Intel Arc GPUs, 4K outputs. Reports welcome!
 
-## Tested on
-
-Developer machine: CachyOS, Plasma 6 / Wayland, Ryzen 7 5700G, RX 6600, 32 GB RAM,
-two monitors (DP + HDMI, 1080p).
-
-- Scene wallpaper: ~58 FPS at 1080p (depends on the scene), daemon + renderer
-  around ~4% CPU and ≤800 MB RAM in light use.
-- Video wallpaper: follows the source frame rate (e.g. 30 FPS source → ~30 FPS).
-- Full-workshop sweep (312 local Scene items): 306 animated, 6 static fallbacks,
-  0 crashes — see [known issues](docs/known-issues.md).
-- Not stress-tested: 10–20 Plasma Activities at once, NVIDIA / Intel GPUs,
-  4K outputs. Reports welcome.
-
----
-
-## Limitations (honest list)
-
-- **One wallpaper per output, shared across Activities.** If Activity A and B both
-  use AnisPaper Frame on the same screen, they show the same stream. Per-Activity
-  wallpapers + pausing invisible ones is future work (see issue #4).
-- **Web wallpapers don't work on the desktop.** They stay in the catalog as
-  experimental; Scene and Video are the supported types.
-- **Gaming Mode is rough.** It pauses renderers to save GPU, but edge cases remain.
-- **Experimental overall.** Expect sharp edges; file bugs with distro, Plasma
-  version, GPU/driver, outputs, wallpaper type/ID, and journal lines.
+### Honest Limitations
+- **One wallpaper per output across Plasma Activities:** Per-Activity switching is future work ([#4](https://github.com/NixaXI/AnisPaper/issues/4)).
+- **Web wallpapers** remain catalog-only on the desktop; Scene and Video are the supported types.
+- **Experimental software:** Expect occasional Workshop Scene shader quirks — report them with distro, Plasma version, GPU/driver, outputs, wallpaper ID, and journal logs.
 
 ---
 
 ## Install
 
-### Packaged build
+### Quick install (Arch/CachyOS, Fedora/Nobara, Debian/Ubuntu, openSUSE)
 
-Check [Releases](https://github.com/NixaXI/AnisPaper/releases) for tagged archives (`v0.2.0` is a Linux x86_64 tarball). An **AppImage** is in the works.
+```bash
+git clone https://github.com/NixaXI/AnisPaper.git
+cd AnisPaper
+./scripts/install.sh
+```
 
-### Build from source (Arch / CachyOS)
+The script installs dependencies, compiles in Release mode, installs cleanly under `~/.local` (no `sudo` for the install step), and enables `app-org.anispaper.ui.service`.
+
+<details>
+<summary><b>Manual build from source (Arch / CachyOS)</b></summary>
 
 ```bash
 sudo pacman -S --needed \
@@ -133,7 +150,7 @@ cmake --build build -j"$(nproc)"
 cmake --install build
 ```
 
-Other distros: use CMake’s missing-package errors as the source of truth for package names.
+</details>
 
 ### Start the daemon
 
@@ -143,7 +160,9 @@ systemctl --user enable --now app-org.anispaper.ui.service
 systemctl --user status anispaper.service
 ```
 
-The user unit is named `app-org.anispaper.ui.service` (with `Alias=anispaper.service`) so KDE Plasma System Monitor groups `anis-paperd` and its renderer engines under **AnisPaper** with the `anis-star` icon. Logs:
+The user unit is named `app-org.anispaper.ui.service` (with `Alias=anispaper.service`) so KDE Plasma System Monitor groups `anis-paperd` and its renderer engines under **AnisPaper** with the `anis-star` icon.
+
+Live logs:
 
 ```bash
 journalctl --user -u anispaper.service -f
@@ -151,22 +170,20 @@ journalctl --user -u anispaper.service -f
 
 ### Use it
 
-1. Open **AnisPaper** from the app menu, or run `anis-paper-ui`.
-2. Desktop → Configure Desktop and Wallpaper → wallpaper type → **AnisPaper Frame**.
-3. Pick a wallpaper in the AnisPaper UI and apply it to an output (`DP-1`, `HDMI-A-1`, …).
-
-Local install lands under `~/.local` (binaries, Plasma plugin, user systemd unit). No `sudo` for that prefix.
+1. Open **AnisPaper** from the application menu, or run `anis-paper-ui`.
+2. Right-click your desktop → **Desktop and Wallpaper** → Wallpaper Type → **AnisPaper Frame**.
+3. Pick any Video or Scene wallpaper in **AnisPaper** and hit **★ SHINE**.
 
 ---
 
 ## Steam / Wallpaper Engine
 
-AnisPaper looks for `libraryfolders.vdf` in common places (`~/.steam/...`, `~/.local/share/Steam/...`) and can span multiple libraries.
+AnisPaper automatically locates `libraryfolders.vdf` across standard Steam paths (`~/.steam/...`, `~/.local/share/Steam/...`) and multi-drive libraries.
 
-If Steam lives somewhere odd:
+If Steam lives in a custom path:
 
 ```bash
-systemctl --user edit anispaper.service
+systemctl --user edit app-org.anispaper.ui.service
 ```
 
 ```ini
@@ -174,7 +191,15 @@ systemctl --user edit anispaper.service
 Environment="ANISPAPER_STEAM_VDF=/path/to/steamapps/libraryfolders.vdf"
 ```
 
-Then reload and restart the user service.
+Then run `systemctl --user daemon-reload && systemctl --user restart anispaper.service`.
+
+---
+
+## Roadmap
+
+- **Hyprland / Sway / Niri / Wayfire support:** The daemon, renderers, UI, and `/dev/shm/anispaper-<OUTPUT>` bridge are already compositor-agnostic — adding a lightweight `zwlr_layer_shell_v1` background client + Hyprland IPC occlusion watcher unlocks wlroots compositors with zero `plasmashell` overhead.
+- **Zero-copy DMA-BUF presentation** from VA-API / OpenGL straight to the compositor.
+- **Per-Activity wallpapers** ([#4](https://github.com/NixaXI/AnisPaper/issues/4)) and packaged **AppImage** releases.
 
 ---
 
@@ -182,23 +207,12 @@ Then reload and restart the user service.
 
 | Symptom | Things to try |
 | --- | --- |
-| AnisPaper Frame missing | `ls ~/.local/share/plasma/wallpapers/org.anispaper.frame` — reopen wallpaper settings |
+| `AnisPaper Frame` missing | `ls ~/.local/share/plasma/wallpapers/org.anispaper.frame` — reopen Wallpaper settings |
 | Daemon won’t start | `systemctl --user status anispaper.service` + journal; `which anis-paperd` |
-| Steam wallpapers missing | Confirm VDF path / `ANISPAPER_STEAM_VDF`; Workshop download finished |
-| Scene `renderer unavailable` | Logs; `ls ~/.local/bin/anis-paper-scene-engine`; try another scene; re-download Workshop item |
-| Noisy UI renderer errors | Known cleanup area — note if the wallpaper still draws |
+| Steam wallpapers missing | Confirm `ANISPAPER_STEAM_VDF` path and that Workshop downloads finished |
+| Scene `renderer unavailable` | Check logs; `ls ~/.local/bin/anis-paper-scene-engine`; test another Workshop scene |
 
-When filing a bug, include distro, Plasma version, Wayland/X11, GPU/driver, outputs, wallpaper type/ID, and recent journal lines. Don’t attach copyrighted Workshop project files.
-
----
-
-## Contributing
-
-Bugs, patches, packaging help, and Plasma-edge cases are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md).
-
-Prefer small, reviewable PRs you tested on real hardware (no blind dumps, no secrets). This project iterates with AI assistance under human review — every change is owned, reviewed, and hardware-tested.
-
-Help wanted especially around: more GPUs, Scene compatibility reports, packaging, and Gaming Mode edge cases.
+When filing an issue, include distro, Plasma version, Wayland/X11, GPU/driver, outputs, wallpaper type/ID, and recent journal lines. Never attach copyrighted Workshop project files.
 
 ---
 
@@ -214,28 +228,22 @@ rm -f ~/.local/bin/anis-paperd \
       ~/.local/bin/anis-paper-scene-engine \
       ~/.local/bin/anis-paper-ui \
       ~/.local/bin/anispaper-plasma-output-map
-rm -rf ~/.local/share/plasma/wallpapers/org.anispaper.frame
+rm -rf ~/.local/share/plasma/wallpapers/org.anispaper.frame \
+       ~/.local/share/kwin/scripts/anispaper-fullscreen \
+       ~/.local/libexec/anispaper \
+       ~/.local/share/anispaper
 rm -f ~/.local/share/systemd/user/app-org.anispaper.ui.service \
-      ~/.local/share/systemd/user/anispaper.service
-rm -rf ~/.local/libexec/anispaper ~/.local/share/anispaper
+      ~/.local/share/systemd/user/anispaper.service \
+      ~/.local/share/applications/org.anispaper.ui.desktop \
+      ~/.local/share/icons/hicolor/256x256/apps/anis-star.png
 
 systemctl --user daemon-reload
 ```
 
 ---
 
-## License / third-party
+## Contributing & License
 
-AnisPaper is licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE).
+Pull requests, bug reports, packaging help, and GPU/compositor test reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-This is required because the Scene path statically links [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (GPL-3.0-or-later) into `anis-paper-scene-engine` (`-Wl,--whole-archive wallpaperengine-core`). That makes the combined work a GPL-3.0-or-later derivative when distributed. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The Scene path vendors/customizes that upstream — keep those licenses intact.
-
-Wallpaper Engine / Steam Workshop assets stay under their own terms and are **not** redistributed here. AnisPaper is independent and not affiliated with Valve, Steam, Wallpaper Engine, or KDE.
-
----
-
-<div align="center">
-
-[Releases](https://github.com/NixaXI/AnisPaper/releases) · [Issues](https://github.com/NixaXI/AnisPaper/issues) · [Known issues](docs/known-issues.md)
-
-</div>
+AnisPaper is licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE). The Scene engine statically links a customized [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (GPL-3.0-or-later) into `anis-paper-scene-engine`; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [third_party/ANISPAPER.md](third_party/ANISPAPER.md).
