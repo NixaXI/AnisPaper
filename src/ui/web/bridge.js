@@ -45,6 +45,7 @@
   }
 
   let client = null;
+  let syncedInitialLive = false;
 
   function ingestCatalog(items) {
     A.catalog.length = 0;
@@ -60,10 +61,9 @@
         state.applied && state.applied[state.out]
           ? state.applied[state.out]
           : null;
-      const target =
-        liveId && A.catalog.some((x) => x.id === liveId)
-          ? liveId
-          : A.catalog[0].id;
+      const hasLive = !!(liveId && A.catalog.some((x) => x.id === liveId));
+      if (hasLive) syncedInitialLive = true;
+      const target = hasLive ? liveId : A.catalog[0].id;
       A.select(target);
     } else {
       A.renderStrip();
@@ -113,7 +113,7 @@
       const name = row.output;
       if (!name) continue;
       const item = A.catalog.find((x) => x.id === row.wallpaperId);
-      state.applied[name] = item ? item.id : null;
+      state.applied[name] = row.wallpaperId || null;
       const fps = typeof row.fps === "number" ? row.fps : 0;
       const paused = !!row.gamingPaused;
       rows.push({
@@ -128,6 +128,18 @@
     }
     if (typeof A.setMeasuredFps === "function") {
       A.setMeasuredFps(parts.join("  ") || "—", rows);
+    }
+    // Live renderers often arrive asynchronously right after the initial
+    // catalog fetch; auto-select the active output's live wallpaper once so
+    // the stage opens on what is actually playing instead of catalog[0].
+    if (!syncedInitialLive && A.catalog.length) {
+      const liveId = state.applied && state.applied[state.out]
+        ? state.applied[state.out]
+        : (rows.length ? rows[0].id : null);
+      if (liveId && A.catalog.some((x) => x.id === liveId)) {
+        syncedInitialLive = true;
+        A.select(liveId);
+      }
     }
     A.renderStrip();
     // Refresh ON badges on the catalog/workshop grids in place so the user
@@ -170,8 +182,9 @@
 
     const pullCatalog = function () {
       client.catalogItems(function (items) {
-        ingestCatalog(items);
         ingestMonitors(client.monitors);
+        ingestRenderers(client.liveRenderers);
+        ingestCatalog(items);
         ingestRenderers(client.liveRenderers);
       });
     };
