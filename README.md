@@ -1,18 +1,16 @@
 <div align="center">
 
-<img src="assets/banner-anispaper.svg" alt="AnisPaper banner" width="100%" />
+<img src="assets/banner-anispaper.png" alt="AnisPaper — Crash-isolated live wallpapers for KDE Plasma 6" width="100%" />
 
-# ★ AnisPaper ★
-
-**"You just watch. The desktop performs itself."**
-
-**Crash-isolated live wallpapers for KDE Plasma 6** — heavy Scene & Video engines run outside `plasmashell`,
-streaming frames straight through shared memory in RAM so a misbehaving wallpaper never takes your desktop down.
+<br />
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-FFD000?style=flat-square&labelColor=111319)](LICENSE)
 [![Plasma 6](https://img.shields.io/badge/KDE_Plasma-6_Wayland-FFD000?style=flat-square&labelColor=111319)](#status)
 [![Memory](https://img.shields.io/badge/RAM-~160_MiB_PSS_(90_MiB_gaming)-FFD000?style=flat-square&labelColor=111319)](#measured-footprint)
 [![GPUs](https://img.shields.io/badge/Tested-AMD_%26_NVIDIA-FFD000?style=flat-square&labelColor=111319)](#tested-on)
+
+**Crash-isolated live wallpapers for KDE Plasma 6** — heavy Scene & Video engines run outside `plasmashell`,
+streaming frames straight through shared memory in RAM so a misbehaving wallpaper never takes your desktop down.
 
 [Demo](#demo) · [Highlights](#highlights) · [Architecture](#architecture) · [Benchmarks](#measured-footprint) · [Install](#install) · [Roadmap](#roadmap) · [Releases](https://github.com/NixaXI/AnisPaper/releases) · [Known issues](docs/known-issues.md)
 
