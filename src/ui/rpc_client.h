@@ -181,6 +181,8 @@ class RpcClient : public QObject {
   void stopQrProcess();
   void startUgcDownload(const QString &id);
   void stopUgcProcess();
+  void openSteamWorkshopPage(const QString &id);
+  void handleUgcFallback(const QString &id);
   void finishWorkshopInstall(const QString &id, bool ok, const QString &detail);
   void setDownload(bool active, int percent, const QString &label);
   void setSteamAuthNeeded(bool needed, bool guard);
@@ -267,4 +269,8 @@ class RpcClient : public QObject {
   bool qrWanted_ = false;
   bool steamUseClient_ = false;
   qint64 lastSteamPokeMs_ = 0;
+  QString ugcOutput_;
+  bool ugcHelperFailed_ = false;
+  bool ugcHelperDone_ = false;
+  bool steamPageOpened_ = false;
 };

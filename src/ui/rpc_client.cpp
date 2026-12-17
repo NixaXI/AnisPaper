@@ -294,6 +294,11 @@ QString ensureUgcHelper() {
 #ifdef ANISPAPER_SOURCE_DIR
       QStringLiteral(ANISPAPER_SOURCE_DIR "/scripts/anispaper-workshop-download.py"),
 #endif
+      QCoreApplication::applicationDirPath() +
+          QStringLiteral("/../share/anispaper/anispaper-workshop-download.py"),
+#ifdef ANISPAPER_INSTALL_DATA_DIR
+      QStringLiteral(ANISPAPER_INSTALL_DATA_DIR "/anispaper/anispaper-workshop-download.py"),
+#endif
       QCoreApplication::applicationDirPath() + QStringLiteral("/anispaper-workshop-download.py"),
       QDir::currentPath() + QStringLiteral("/scripts/anispaper-workshop-download.py"),
   };
@@ -506,7 +511,8 @@ bool steamProcessRunning() {
     if (!cmd.open(QIODevice::ReadOnly)) continue;
     const QByteArray raw = cmd.readAll();
     if (raw.contains("steamwebhelper") || raw.contains("ubuntu12_32/steam") ||
-        raw.endsWith("\0steam") || raw.contains("/usr/bin/steam"))
+        raw.contains("steamrt64/steam") || raw.endsWith("\0steam") ||
+        raw.contains("/usr/bin/steam"))
       return true;
   }
   return false;
@@ -939,7 +945,13 @@ void RpcClient::subscribeWorkshop(const QString &publishedFileId) {
   }
   if (workshopInstallBusy_) {
     if (downloadId_ == id) {
-      if (steamClientLoggedOn()) openSteamForWorkshop();
+      if (ugcHelperFailed_) {
+        openSteamWorkshopPage(id);
+        setToast(QStringLiteral(
+            "Abrí Steam y hacé clic en Suscribirse — AnisPaper lo agrega solo al terminar."));
+      } else if (steamClientLoggedOn()) {
+        openSteamForWorkshop();
+      }
       return;
     }
     finishWorkshopInstall(downloadId_, false, QStringLiteral("cancel"));
@@ -972,6 +984,10 @@ void RpcClient::subscribeWorkshop(const QString &publishedFileId) {
   qrWanted_ = false;
   steamUseClient_ = true;
   lastSteamPokeMs_ = 0;
+  ugcOutput_.clear();
+  ugcHelperFailed_ = false;
+  ugcHelperDone_ = false;
+  steamPageOpened_ = false;
   fetchDownloadSize(id);
   ensureSteamcmdThenInstall(id);
 }
@@ -983,6 +999,10 @@ void RpcClient::finishWorkshopInstall(const QString &id, bool ok, const QString 
   downloadWaitUntilMs_ = 0;
   downloadBeganMs_ = 0;
   downloadId_.clear();
+  ugcOutput_.clear();
+  ugcHelperFailed_ = false;
+  ugcHelperDone_ = false;
+  steamPageOpened_ = false;
   steamAuthQr_.clear();
   steamAuthQrUrl_.clear();
   steamAuthQrLink_.clear();
@@ -998,6 +1018,17 @@ void RpcClient::finishWorkshopInstall(const QString &id, bool ok, const QString 
     return;
   }
   setDownload(true, 100, QStringLiteral("Listo"));
+  bool updatedWorkshop = false;
+  for (auto &value : workshopItems_) {
+    auto row = value.toMap();
+    if (row.value(QStringLiteral("id")).toString() == id &&
+        !row.value(QStringLiteral("installed")).toBool()) {
+      row.insert(QStringLiteral("installed"), true);
+      value = row;
+      updatedWorkshop = true;
+    }
+  }
+  if (updatedWorkshop) emit workshopItemsChanged();
   QString folder = QFileInfo(findInstalledWorkshopItem(id)).absolutePath();
   if (folder.isEmpty()) {
     folder = workshopInstallRoot() + QStringLiteral("/steamapps/workshop/content/431960");
@@ -1183,10 +1214,14 @@ void RpcClient::pollDownloadProgress() {
     QString label = QStringLiteral("Abrí la app de Steam");
     if (running && !loggedOn)
       label = QStringLiteral("Iniciá sesión en Steam (no en AnisPaper)");
+    else if (loggedOn && ugcHelperFailed_)
+      label = QStringLiteral("Suscribite en Steam — esperando descarga…");
+    else if (loggedOn && ugcHelperDone_)
+      label = QStringLiteral("Finalizando descarga en Steam…");
     else if (loggedOn)
       label = QStringLiteral("Encolado en Steam · Manage Downloads");
-    setDownload(true, -1, label);
-    if (loggedOn) {
+    setDownload(true, ugcHelperDone_ ? 99 : -1, label);
+    if (loggedOn && !ugcHelperFailed_ && !ugcHelperDone_) {
       const qint64 now = QDateTime::currentMSecsSinceEpoch();
       if (now - lastSteamPokeMs_ > 8000) {
         lastSteamPokeMs_ = now;
@@ -1224,44 +1259,68 @@ void RpcClient::startSteamClientWait(const QString &id, const QString &steamcmdE
     lastSteamPokeMs_ = QDateTime::currentMSecsSinceEpoch();
     if (steamClientLoggedOn()) openSteamForWorkshop();
   }
-  const bool running = steamProcessRunning();
-  const bool loggedOn = steamClientLoggedOn();
-  if (!running)
-    setToast(QStringLiteral("Abrí Steam. AnisPaper no pide usuario ni contraseña."));
-  else if (!loggedOn)
-    setToast(QStringLiteral("Iniciá sesión en Steam. AnisPaper no pide tu contraseña."));
-  else
-    setToast(QStringLiteral("Steam detectado — encolando en Manage Downloads…"));
-  setDownload(true, -1,
-              !running ? QStringLiteral("Abrí la app de Steam")
-              : !loggedOn ? QStringLiteral("Iniciá sesión en Steam (no en AnisPaper)")
-                          : QStringLiteral("Encolado en Steam · Manage Downloads"));
+  if (!ugcHelperFailed_ && !ugcHelperDone_) {
+    const bool running = steamProcessRunning();
+    const bool loggedOn = steamClientLoggedOn();
+    if (!running)
+      setToast(QStringLiteral("Abrí Steam. AnisPaper no pide usuario ni contraseña."));
+    else if (!loggedOn)
+      setToast(QStringLiteral("Iniciá sesión en Steam. AnisPaper no pide tu contraseña."));
+    else
+      setToast(QStringLiteral("Steam detectado — encolando en Manage Downloads…"));
+    setDownload(true, -1,
+                !running ? QStringLiteral("Abrí la app de Steam")
+                : !loggedOn ? QStringLiteral("Iniciá sesión en Steam (no en AnisPaper)")
+                            : QStringLiteral("Encolado en Steam · Manage Downloads"));
+  }
   downloadPoll_.start();
 }
 
 void RpcClient::openSteamForWorkshop() {
-  if (downloadId_.isEmpty() || !steamClientLoggedOn()) return;
+  if (downloadId_.isEmpty() || !steamClientLoggedOn() || ugcHelperFailed_ || ugcHelperDone_)
+    return;
   startUgcDownload(downloadId_);
+}
+
+void RpcClient::openSteamWorkshopPage(const QString &id) {
+  if (id.isEmpty()) return;
+  QDesktopServices::openUrl(QUrl(QStringLiteral("steam://url/CommunityFilePage/%1").arg(id)));
+}
+
+void RpcClient::handleUgcFallback(const QString &id) {
+  ugcHelperFailed_ = true;
+  if (!steamPageOpened_) {
+    steamPageOpened_ = true;
+    openSteamWorkshopPage(id);
+  }
+  setToast(QStringLiteral(
+      "Abrí Steam y hacé clic en Suscribirse — AnisPaper lo agrega solo al terminar."));
+  if (downloadLastBytes_ <= 0) {
+    setDownload(true, -1, QStringLiteral("Suscribite en Steam — esperando descarga…"));
+  }
 }
 
 void RpcClient::stopUgcProcess() {
   if (!ugcProcess_) return;
   auto *process = ugcProcess_.data();
   ugcProcess_.clear();
-  process->kill();
+  if (process->state() != QProcess::NotRunning) {
+    process->terminate();
+    if (!process->waitForFinished(400)) process->kill();
+  }
   process->deleteLater();
 }
 
 void RpcClient::startUgcDownload(const QString &id) {
-  if (id.isEmpty()) return;
+  if (id.isEmpty() || ugcHelperFailed_ || ugcHelperDone_) return;
   if (ugcProcess_ && ugcProcess_->state() != QProcess::NotRunning) return;
   const QString helper = ensureUgcHelper();
   const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
   if (helper.isEmpty() || python.isEmpty()) {
-    QDesktopServices::openUrl(
-        QUrl(QStringLiteral("steam://url/SubscribeToFile/%1").arg(id)));
+    handleUgcFallback(id);
     return;
   }
+  ugcOutput_.clear();
   const QString steamRoot =
       QDir::homePath() + QStringLiteral("/.local/share/Steam");
   auto *process = new QProcess(this);
@@ -1276,38 +1335,60 @@ void RpcClient::startUgcDownload(const QString &id) {
   process->setProcessChannelMode(QProcess::MergedChannels);
   connect(process, &QProcess::readyRead, this, [this, process] {
     const QString chunk = QString::fromUtf8(process->readAll());
+    ugcOutput_.append(chunk);
+    if (ugcOutput_.size() > 4096) ugcOutput_ = ugcOutput_.right(4096);
     QRegularExpression bytesRe(QStringLiteral("BYTES (\\d+) (\\d+)"));
-    const auto match = bytesRe.match(chunk);
-    if (match.hasMatch()) {
-      const qint64 have = match.captured(1).toLongLong();
-      const qint64 total = match.captured(2).toLongLong();
+    QRegularExpressionMatch lastMatch;
+    auto it = bytesRe.globalMatch(chunk);
+    while (it.hasNext()) lastMatch = it.next();
+    if (lastMatch.hasMatch()) {
+      const qint64 have = lastMatch.captured(1).toLongLong();
+      const qint64 total = lastMatch.captured(2).toLongLong();
+      if (have > 0) downloadLastBytes_ = qMax(downloadLastBytes_, have);
       if (total > 0 && have >= 0) {
         const int percent = qBound(1, static_cast<int>((have * 100) / total), 99);
         setDownload(true, percent,
                     QStringLiteral("Steam · Manage Downloads  %1 MB")
                         .arg(have / (1024 * 1024)));
-      } else {
-        setDownload(true, -1, QStringLiteral("Encolado en Steam · Manage Downloads"));
+        return;
       }
-    } else if (chunk.contains(QStringLiteral("QUEUED"))) {
+    }
+    if (chunk.contains(QStringLiteral("QUEUED 1"))) {
       setDownload(true, -1, QStringLiteral("Encolado en Steam · Manage Downloads"));
     }
   });
-  connect(process, &QProcess::finished, this, [this, process, id](int code, QProcess::ExitStatus) {
-    process->deleteLater();
-    if (ugcProcess_ == process) ugcProcess_.clear();
-    if (!workshopInstallBusy_ || downloadId_ != id) return;
-    if (!findInstalledWorkshopItem(id).isEmpty() || code == 0) {
-      if (!findInstalledWorkshopItem(id).isEmpty()) finishWorkshopInstall(id, true, {});
-    }
-  });
+  connect(process, &QProcess::finished, this,
+          [this, process, id](int code, QProcess::ExitStatus status) {
+            ugcOutput_.append(QString::fromUtf8(process->readAll()));
+            process->deleteLater();
+            if (ugcProcess_ == process) ugcProcess_.clear();
+            if (!workshopInstallBusy_ || downloadId_ != id) return;
+            if (!findInstalledWorkshopItem(id).isEmpty()) {
+              finishWorkshopInstall(id, true, {});
+              return;
+            }
+            if (status == QProcess::NormalExit && code == 0) {
+              ugcHelperDone_ = true;
+              setDownload(true, 99, QStringLiteral("Finalizando descarga en Steam…"));
+              return;
+            }
+            if (ugcOutput_.contains(QStringLiteral("FAIL not_running")) || !steamProcessRunning()) {
+              setDownload(true, -1, QStringLiteral("Abrí la app de Steam"));
+              return;
+            }
+            if (ugcOutput_.contains(QStringLiteral("FAIL not_logged_on")) ||
+                !steamClientLoggedOn()) {
+              setDownload(true, -1, QStringLiteral("Iniciá sesión en Steam (no en AnisPaper)"));
+              return;
+            }
+            handleUgcFallback(id);
+          });
   process->start(python, {helper, QStringLiteral("--id"), id, QStringLiteral("--timeout"),
                           QStringLiteral("900")});
   if (!process->waitForStarted(8000)) {
     process->deleteLater();
     ugcProcess_.clear();
-    QDesktopServices::openUrl(
-        QUrl(QStringLiteral("steam://url/SubscribeToFile/%1").arg(id)));
+    handleUgcFallback(id);
   }
 }
 
@@ -1984,10 +2065,6 @@ void RpcClient::bootstrap() {
       setSelectedId(preferred.isEmpty() && !items.isEmpty()
                         ? items.first().toObject().value("id").toString()
                         : preferred);
-    }
-    const QString ready = findInstalledWorkshopItem(QStringLiteral("3786237445"));
-    if (!ready.isEmpty()) {
-      send("catalog.addFolder", {{"path", QFileInfo(ready).absolutePath()}}, {});
     }
   });
   send("monitor.list", {}, [this](const QJsonValue &result, const QString &) {

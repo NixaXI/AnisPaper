@@ -37,6 +37,7 @@
       type: typeOf(raw),
       g: hueGrad(raw.id),
       pv: sized(raw.preview, 640),
+      pvHi: sized(raw.preview, 1280),
       sub: typeOf(raw),
       favorite: !!raw.favorite,
       tags: Array.isArray(raw.tags) ? raw.tags : [],
@@ -50,9 +51,17 @@
   function ingestCatalog(items) {
     A.catalog.length = 0;
     for (const raw of items || []) A.catalog.push(toItem(raw));
+    if (Array.isArray(A.workshop) && A.workshop.length) {
+      const owned = new Set(A.catalog.map((c) => String(c.id || "")));
+      for (const w of A.workshop) {
+        const sid = String(w.id || "");
+        if (owned.has("steam:" + sid) || owned.has(sid)) w.installed = true;
+      }
+    }
     if (typeof A.renderLibrary === "function") A.renderLibrary();
     if (typeof A.renderWorkshop === "function") A.renderWorkshop();
     if (typeof A.renderProps === "function") A.renderProps();
+    if (typeof A.renderStrip === "function") A.renderStrip();
     if (!A.catalog.length) return;
     if (!A.catalog.some((x) => x.id === state.selected)) {
       // Prefer the wallpaper that is actually live on the current output so
@@ -122,12 +131,13 @@
         output: name,
         fps: fps,
         paused: paused,
+        pauseReason: row.pauseReason || "",
         running: row.state === "running",
       });
       parts.push(shortOut(name) + " " + (paused ? "—" : Math.round(fps)));
     }
     if (typeof A.setMeasuredFps === "function") {
-      A.setMeasuredFps(parts.join("  ") || "—", rows);
+      A.setMeasuredFps(parts.join(" · ") || "—", rows);
     }
     // Live renderers often arrive asynchronously right after the initial
     // catalog fetch; auto-select the active output's live wallpaper once so
@@ -383,6 +393,12 @@
       if (num) num.textContent = !on || pct < 0 ? "" : pct + "%";
     };
     if (client.downloadChanged) client.downloadChanged.connect(syncDownload);
+    const dlCancel = A.$("#dlCancel");
+    if (dlCancel) {
+      dlCancel.addEventListener("click", function () {
+        if (client && typeof client.cancelSteamAuth === "function") client.cancelSteamAuth();
+      });
+    }
     syncDownload();
 
     ingestWorkshop();
