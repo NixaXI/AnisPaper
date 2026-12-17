@@ -1,0 +1,66 @@
+# Maintainer: NixaXI <https://github.com/NixaXI/AnisPaper>
+pkgname=anispaper
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Crash-isolated live wallpaper engine for KDE Plasma 6 / Wayland"
+arch=('x86_64')
+url="https://github.com/NixaXI/AnisPaper"
+license=('GPL-3.0-or-later')
+depends=(
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-webengine'
+  'qt6-webchannel'
+  'wayland'
+  'mpv'
+  'libva'
+  'libjpeg-turbo'
+  'glew'
+  'freeglut'
+  'sdl2'
+  'lz4'
+  'ffmpeg'
+  'libpulse'
+  'freetype2'
+  'dbus'
+  'python'
+  'libx11'
+  'libxrandr'
+  'libxinerama'
+  'libxcursor'
+  'libxi'
+  'libxxf86vm'
+  'zlib'
+)
+makedepends=(
+  'cmake'
+  'ninja'
+  'pkgconf'
+  'wayland-protocols'
+  'glm'
+)
+optdepends=(
+  'kauth: optional SDDM login wallpaper helper'
+  'steam: download and sync Wallpaper Engine Workshop items'
+)
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/NixaXI/AnisPaper/releases/download/v$pkgver/$pkgname-$pkgver-src.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cmake -S "$srcdir/AnisPaper-$pkgver" -B "$srcdir/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DANISPAPER_SYSTEMD_USER_DIR=lib/systemd/user \
+    -DANISPAPER_ENABLE_SCENE_ENGINE=ON \
+    -DBUILD_TESTING=OFF
+  cmake --build "$srcdir/build"
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+  install -Dm644 "$srcdir/AnisPaper-$pkgver/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/AnisPaper-$pkgver/THIRD_PARTY_NOTICES.md" \
+    "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
+}

@@ -26,7 +26,7 @@ streaming frames straight through shared memory in RAM so a misbehaving wallpape
      alt="AnisPaper Starlight running live NIKKE Anis wallpapers on KDE Plasma 6 Wayland"
      width="900" />
 
-*Live 4K 60 FPS wallpapers managed from the **Anis Starlight** control room on KDE Plasma 6 Wayland.*
+*Live 60 FPS wallpapers managed from the **Anis Starlight** control room on KDE Plasma 6 Wayland.*
 
 </div>
 
@@ -41,6 +41,7 @@ streaming frames straight through shared memory in RAM so a misbehaving wallpape
 - **Evidence-based Gaming Mode + VRAM eviction:** Detects running Steam/Proton/custom-blacklisted games, pauses immediately, and cleanly unloads `anis-paper-scene-engine` after 8 s — returning **~167 MiB VRAM + ~80 MiB RAM** to your game while keeping the frozen wallpaper frame on screen.
 - **Lazy Scene Audio:** Opens zero PipeWire/SDL threads while muted (`volume = 0`) or paused; activates on the fly if you turn volume up.
 - **Native KDE System Monitor integration:** Installed as `app-org.anispaper.ui.service` (`Alias=anispaper.service`), grouping `anis-paperd` and all renderer engines under **AnisPaper** with the `anis-star` icon and real CPU / RAM / GPU usage.
+- **Built-in Steam Workshop browsing & subscribe:** Searches Wallpaper Engine Workshop with age-rating/type filters and queues downloads through your running Steam client via `steamclient.so` (no password prompts; falls back to opening `steam://url/CommunityFilePage/<id>` once if IPC is unavailable).
 
 ---
 
@@ -48,7 +49,7 @@ streaming frames straight through shared memory in RAM so a misbehaving wallpape
 
 | Component | Role |
 | --- | --- |
-| **`anis-paper-ui`** | **Anis Starlight** Qt6 control room (no Electron) |
+| **`anis-paper-ui`** | **Anis Starlight** Qt6 WebEngine control room (exits completely to 0 RAM when closed; daemon and engines are pure C++) |
 | **`anis-paperd`** | Session daemon, Steam Workshop catalog, monitor mapping, watchdog, Gaming Mode |
 | **`anis-paper-video-engine`** | Native FFmpeg + VA-API video renderer (isolated process) |
 | **`anis-paper-scene-engine`** | Offscreen Wallpaper Engine Scene renderer (`linux-wallpaperengine`, isolated process) |
@@ -91,12 +92,12 @@ Measured on dual **1920×1080 @ 60 Hz** outputs (`DP-1` native Scene + `HDMI-A-1
 | Multi-monitor (per-output wallpapers & occlusion pause) | **Working** |
 | **Video** wallpapers (native FFmpeg / VA-API) | **Working** |
 | Wallpaper Engine **Scene** wallpapers | **Working** (experimental) |
-| Steam Workshop discovery (multi-library) | **Working** |
+| Steam Workshop discovery & subscribe (multi-library) | **Working** |
 | Gaming Mode + automatic Scene VRAM eviction | **Working** |
 | KDE System Monitor app grouping (`AnisPaper`) | **Working** |
 | KDE Plasma 6 / X11 | Experimental |
 | **Web** wallpapers on desktop | Experimental / catalog-only — see [known issues](docs/known-issues.md) |
-| **Hyprland / Sway / Niri** (`wlr-layer-shell`) | Planned — see [Roadmap](#roadmap) |
+| **Hyprland / Sway / Niri** (`wlr-layer-shell`) | Experimental (`experimental/hyprland-layer-shell` branch) |
 
 > AnisPaper does **not** ship Steam Workshop content or Wallpaper Engine proprietary assets. You need your own Steam + Wallpaper Engine installation for Workshop Scene items.
 
@@ -114,7 +115,20 @@ Measured on dual **1920×1080 @ 60 Hz** outputs (`DP-1` native Scene + `HDMI-A-1
 
 ## Install
 
-### Quick install (Arch/CachyOS, Fedora/Nobara, Debian/Ubuntu, openSUSE)
+### Prebuilt packages (recommended)
+
+Download the package for your distro from the [Releases](https://github.com/NixaXI/AnisPaper/releases) page (includes `SHA256SUMS.txt`):
+
+| Distro family | Package | Install command |
+| :--- | :--- | :--- |
+| **Arch / CachyOS / EndeavourOS** | `.pkg.tar.zst` (or `packaging/arch/PKGBUILD`) | `sudo pacman -U anispaper-*.pkg.tar.zst` |
+| **Fedora / Nobara** | `.rpm` (match your Fedora release) | `sudo dnf install ./anispaper-*.rpm` |
+| **Debian / Ubuntu / Kubuntu** | `.deb` (match your distro release) | `sudo apt install ./anispaper_*.deb` |
+| **openSUSE Tumbleweed / other** | Source build (`install.sh`) | See below |
+
+> **Why separate distro packages?** `AnisPaper Frame` (`libanispaperframeprovider.so`) is a native QML plugin loaded straight into `plasmashell`, so it has to match your distro's Qt 6 ABI. If your release isn't listed (or after a major Qt upgrade), use the 1-command source install below.
+
+### Quick install from source (Arch/CachyOS, Fedora/Nobara, Debian/Ubuntu, openSUSE)
 
 ```bash
 git clone https://github.com/NixaXI/AnisPaper.git
@@ -122,19 +136,19 @@ cd AnisPaper
 ./scripts/install.sh
 ```
 
-The script installs dependencies, compiles in Release mode, installs cleanly under `~/.local` (no `sudo` for the install step), and enables `app-org.anispaper.ui.service`.
+The script installs dependencies (`pacman`, `dnf`, `apt`, or `zypper`), compiles in Release mode, installs cleanly under `~/.local` (no `sudo` for the install step), and enables `app-org.anispaper.ui.service`.
 
 <details>
 <summary><b>Manual build from source (Arch / CachyOS)</b></summary>
 
 ```bash
 sudo pacman -S --needed \
-  base-devel cmake pkgconf \
-  qt6-base qt6-declarative qt6-webengine \
-  kauth wayland \
-  mpv libva libjpeg-turbo \
+  base-devel cmake ninja pkgconf \
+  qt6-base qt6-declarative qt6-webengine qt6-webchannel \
+  kauth wayland wayland-protocols \
+  mpv libva libjpeg-turbo glm \
   mesa glew freeglut \
-  sdl2 lz4 ffmpeg libpulse freetype2 dbus \
+  sdl2 lz4 ffmpeg libpulse freetype2 dbus python \
   libx11 libxrandr libxinerama libxcursor libxi libxxf86vm
 
 git clone https://github.com/NixaXI/AnisPaper.git
@@ -170,7 +184,7 @@ journalctl --user -u anispaper.service -f
 
 1. Open **AnisPaper** from the application menu, or run `anis-paper-ui`.
 2. Right-click your desktop → **Desktop and Wallpaper** → Wallpaper Type → **AnisPaper Frame**.
-3. Pick any Video or Scene wallpaper in **AnisPaper** and hit **★ SHINE**.
+3. Pick any Video or Scene wallpaper in **AnisPaper** and click **Shine**.
 
 ---
 
@@ -195,9 +209,10 @@ Then run `systemctl --user daemon-reload && systemctl --user restart anispaper.s
 
 ## Roadmap
 
-- **Hyprland / Sway / Niri / Wayfire support:** The daemon, renderers, UI, and `/dev/shm/anispaper-<OUTPUT>` bridge are already compositor-agnostic — adding a lightweight `zwlr_layer_shell_v1` background client + Hyprland IPC occlusion watcher unlocks wlroots compositors with zero `plasmashell` overhead.
+- **Native Rust control room (`v0.4.0`):** Replace the `Qt6::WebEngineWidgets` UI shell with a native Rust frontend to drop the Chromium dependency and shrink package size.
+- **Hyprland / Sway / Niri / Wayfire support:** Prototype lives on the `experimental/hyprland-layer-shell` branch (zero-Qt `zwlr_layer_shell_v1` client + Hyprland IPC occlusion watcher) — real-hardware testing welcome before merging to `main`.
 - **Zero-copy DMA-BUF presentation** from VA-API / OpenGL straight to the compositor.
-- **Per-Activity wallpapers** ([#4](https://github.com/NixaXI/AnisPaper/issues/4)) and packaged **AppImage** releases.
+- **Per-Activity wallpapers** ([#4](https://github.com/NixaXI/AnisPaper/issues/4)) and AUR / COPR / openSUSE OBS publishing.
 
 ---
 

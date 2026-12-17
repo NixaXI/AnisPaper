@@ -2,8 +2,9 @@
 # AnisPaper one-click local installer.
 #
 # Builds from source into $HOME/.local (no sudo for the install itself) and
-# enables the user systemd service.  Dependency installation is attempted only
-# on known distributions and can be skipped with ANISPAPER_SKIP_DEPS=1.
+# enables the user systemd service.  Dependency installation is attempted on
+# Arch, Fedora/Nobara, Debian/Ubuntu, and openSUSE, and can be skipped with
+# ANISPAPER_SKIP_DEPS=1.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,7 +18,7 @@ detect_distro() {
   if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
-    echo "${ID:-unknown}"
+    echo "${ID:-unknown} ${ID_LIKE:-}"
   else
     echo unknown
   fi
@@ -25,53 +26,100 @@ detect_distro() {
 
 install_deps_arch() {
   sudo pacman -S --needed --noconfirm \
-    base-devel cmake pkgconf \
-    qt6-base qt6-declarative qt6-webengine \
+    base-devel cmake ninja pkgconf \
+    qt6-base qt6-declarative qt6-webengine qt6-webchannel \
     kauth \
-    wayland \
-    mpv libva libjpeg-turbo \
+    wayland wayland-protocols \
+    mpv libva libjpeg-turbo glm \
     mesa glew freeglut \
-    sdl2 lz4 ffmpeg libpulse freetype2 dbus \
+    sdl2 lz4 ffmpeg libpulse freetype2 dbus python \
     libx11 libxrandr libxinerama libxcursor libxi libxxf86vm
+}
+
+install_deps_fedora() {
+  sudo dnf install -y \
+    gcc-c++ cmake ninja-build pkgconf-pkg-config \
+    qt6-qtbase-devel qt6-qtdeclarative-devel \
+    qt6-qtwebengine-devel qt6-qtwebchannel-devel \
+    wayland-devel wayland-protocols-devel \
+    mpv-devel libva-devel libjpeg-turbo-devel glm-devel \
+    mesa-libGL-devel 'pkgconfig(egl)' glew-devel freeglut-devel \
+    'pkgconfig(sdl2)' lz4-devel \
+    'pkgconfig(libavformat)' 'pkgconfig(libavcodec)' 'pkgconfig(libavutil)' \
+    'pkgconfig(libswscale)' 'pkgconfig(libswresample)' \
+    pulseaudio-libs-devel freetype-devel dbus-devel python3 \
+    zlib-ng-compat-devel \
+    libX11-devel libXrandr-devel libXinerama-devel \
+    libXcursor-devel libXi-devel libXxf86vm-devel
 }
 
 install_deps_debian() {
   sudo apt-get update
   sudo apt-get install -y \
     build-essential cmake pkg-config ninja-build \
-    qt6-base-dev qt6-declarative-dev qt6-webengine-dev \
+    qt6-base-dev qt6-declarative-dev \
+    qt6-webengine-dev qt6-webchannel-dev \
     libkf6auth-dev \
     libwayland-dev wayland-protocols \
     libmpv-dev libva-dev libavformat-dev libavcodec-dev libavutil-dev \
-    libswscale-dev libswresample-dev libjpeg-turbo8-dev \
+    libswscale-dev libswresample-dev libjpeg-dev libglm-dev \
     libglew-dev freeglut3-dev \
     libsdl2-dev liblz4-dev libpulse-dev libfreetype-dev libdbus-1-dev \
+    python3 \
     libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
     libxxf86vm-dev
+}
+
+install_deps_opensuse() {
+  sudo zypper --non-interactive install --no-recommends \
+    gcc-c++ cmake ninja pkg-config \
+    qt6-base-devel qt6-declarative-devel \
+    qt6-webengine-devel qt6-webchannel-devel \
+    wayland-devel wayland-protocols-devel \
+    mpv-devel libva-devel libjpeg8-devel glm-devel \
+    Mesa-libGL-devel Mesa-libEGL-devel glew-devel freeglut-devel \
+    'pkgconfig(sdl2)' liblz4-devel \
+    'pkgconfig(libavformat)' 'pkgconfig(libavcodec)' 'pkgconfig(libavutil)' \
+    'pkgconfig(libswscale)' 'pkgconfig(libswresample)' \
+    libpulse-devel freetype2-devel dbus-1-devel python3 zlib-devel \
+    libX11-devel libXrandr-devel libXinerama-devel \
+    libXcursor-devel libXi-devel libXxf86vm-devel
 }
 
 main() {
   log "AnisPaper installer (repo: $REPO_ROOT)"
 
-  local distro
-  distro="$(detect_distro)"
   if [[ "${ANISPAPER_SKIP_DEPS:-0}" != "1" ]]; then
-    case "$distro" in
-      arch|cachyos|endeavouros|manjaro)
+    local distro_info
+    distro_info="$(detect_distro)"
+    case " $distro_info " in
+      *" arch "*|*" cachyos "*|*" endeavouros "*|*" manjaro "*|*" garuda "*)
         log "Installing build dependencies (pacman)"
         install_deps_arch
         ;;
-      debian|ubuntu|linuxmint|pop)
+      *" fedora "*|*" nobara "*|*" ultramarine "*|*" rhel "*|*" rocky "*|*" almalinux "*)
+        log "Installing build dependencies (dnf)"
+        install_deps_fedora
+        ;;
+      *" debian "*|*" ubuntu "*|*" kubuntu "*|*" neon "*|*" linuxmint "*|*" pop "*)
         log "Installing build dependencies (apt)"
         install_deps_debian
         ;;
+      *" opensuse"*|*" suse "*|*" sles "*)
+        log "Installing build dependencies (zypper)"
+        install_deps_opensuse
+        ;;
       *)
-        log "Unknown distro '$distro': skipping dependency install."
-        log "If the CMake configure fails, install the packages listed in README.md."
+        log "Unknown distro ('$distro_info'): skipping dependency install."
+        log "Install the dependencies listed in README.md and re-run."
         ;;
     esac
   else
     log "Skipping dependency installation (ANISPAPER_SKIP_DEPS=1)"
+  fi
+
+  if [[ ! -f /usr/include/glm/glm.hpp && -f "$HOME/.local/include/glm/glm.hpp" ]]; then
+    export CPATH="$HOME/.local/include${CPATH:+:$CPATH}"
   fi
 
   log "Configuring ($BUILD_TYPE, prefix: $PREFIX)"
@@ -96,8 +144,10 @@ main() {
 AnisPaper installed.
 
   1. Select the "AnisPaper Frame" wallpaper type in Plasma (once).
-  2. Launch "AnisPaper" (anis-paper-ui) and apply a wallpaper.
-  3. Logs: journalctl --user -u anispaper.service -f
+  2. Optional: enable per-monitor pause when covered:
+       System Settings -> Window Management -> KWin Scripts -> anispaper-fullscreen
+  3. Launch "AnisPaper" (anis-paper-ui) and apply a wallpaper.
+  4. Logs: journalctl --user -u anispaper.service -f
 
 Re-run this script any time to update. Uninstall steps are in README.md.
 EOF

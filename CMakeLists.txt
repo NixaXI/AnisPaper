@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(anispaper LANGUAGES C CXX)
+project(anispaper VERSION 0.3.0 LANGUAGES C CXX)
 
 include(CTest)
 
@@ -224,7 +224,8 @@ target_link_libraries(anis-paper-ui PRIVATE
 )
 target_compile_options(anis-paper-ui PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(anis-paper-ui PRIVATE
-    ANISPAPER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    ANISPAPER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    ANISPAPER_INSTALL_DATA_DIR="${CMAKE_INSTALL_PREFIX}/share")
 
 # This QML extension registers image://anispaper on the Plasma wallpaper
 # engine. Keep its build-tree layout identical to the installed local module
@@ -264,6 +265,8 @@ install(PROGRAMS tools/sddm/anispaper-sddm-install
 install(PROGRAMS packaging/systemd/anis-paperd-session-wrapper
         DESTINATION libexec/anispaper)
 install(FILES assets/anispaper/fallback.jpg DESTINATION share/anispaper)
+install(PROGRAMS scripts/anispaper-workshop-download.py
+        DESTINATION share/anispaper)
 install(FILES assets/anis-star.png DESTINATION share/icons/hicolor/256x256/apps)
 install(TARGETS anispaperframeprovider
     LIBRARY DESTINATION share/plasma/wallpapers/org.anispaper.frame/contents/ui/org/anispaper/frame
@@ -300,7 +303,11 @@ install(FILES packaging/kwin/anispaper-fullscreen/contents/code/main.js
 configure_file(packaging/systemd/anispaper.service.in app-org.anispaper.ui.service @ONLY)
 # User units are discovered under $XDG_DATA_HOME/systemd/user.  With
 # --prefix ~/.local this expands to ~/.local/share/systemd/user, not lib/.
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/app-org.anispaper.ui.service DESTINATION share/systemd/user)
+# System packages (.deb/.rpm/PKGBUILD) may override this to lib/systemd/user.
+set(ANISPAPER_SYSTEMD_USER_DIR "share/systemd/user" CACHE STRING
+    "Install directory for the systemd user unit, relative to CMAKE_INSTALL_PREFIX")
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/app-org.anispaper.ui.service
+        DESTINATION "${ANISPAPER_SYSTEMD_USER_DIR}")
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME sddm_helper

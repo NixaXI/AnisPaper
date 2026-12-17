@@ -1,0 +1,312 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/publish (e.g. v0.3.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  source:
+    name: Source tarball
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build source archive
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz \
+            --prefix="AnisPaper-${{ steps.meta.outputs.version }}/" \
+            -o "dist/anispaper-${{ steps.meta.outputs.version }}-src.tar.gz" \
+            "${{ steps.meta.outputs.tag }}"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-archive
+          path: dist/anispaper-*-src.tar.gz
+
+  build-arch:
+    name: Arch (.pkg.tar.zst)
+    needs: source
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-archive
+          path: work
+
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm \
+            base-devel cmake ninja pkgconf sudo \
+            qt6-base qt6-declarative qt6-webengine qt6-webchannel \
+            wayland wayland-protocols \
+            mpv libva libjpeg-turbo glm \
+            mesa glew freeglut \
+            sdl2 lz4 ffmpeg libpulse freetype2 dbus python zlib \
+            libx11 libxrandr libxinerama libxcursor libxi libxxf86vm
+
+      - name: Build Arch package
+        run: |
+          VER="${{ needs.source.outputs.version }}"
+          useradd -m builder
+          mkdir -p /tmp/pkgbuild dist
+          cp "work/anispaper-${VER}-src.tar.gz" /tmp/pkgbuild/
+          tar -xzf "work/anispaper-${VER}-src.tar.gz" -C /tmp/pkgbuild --strip-components=3 "AnisPaper-${VER}/packaging/arch/PKGBUILD"
+          SHA="$(sha256sum "/tmp/pkgbuild/anispaper-${VER}-src.tar.gz" | awk '{print $1}')"
+          sed -i "s/^pkgver=.*/pkgver=${VER}/" /tmp/pkgbuild/PKGBUILD
+          sed -i "s/^sha256sums=.*/sha256sums=('${SHA}')/" /tmp/pkgbuild/PKGBUILD
+          ln -sf "anispaper-${VER}-src.tar.gz" "/tmp/pkgbuild/anispaper-${VER}.tar.gz"
+          chown -R builder:builder /tmp/pkgbuild
+          su - builder -c "cd /tmp/pkgbuild && makepkg -f --noconfirm --nodeps"
+          cp /tmp/pkgbuild/anispaper-*.pkg.tar.zst dist/
+          cp /tmp/pkgbuild/PKGBUILD dist/PKGBUILD
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-arch
+          path: dist/*
+
+  build-rpm:
+    name: Fedora ${{ matrix.release }} (.rpm)
+    needs: source
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['43', '44', '45']
+    container:
+      image: fedora:${{ matrix.release }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-archive
+          path: work
+
+      - name: Install build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            rpm-build cmake ninja-build gcc-c++ pkgconf-pkg-config tar \
+            qt6-qtbase-devel qt6-qtdeclarative-devel \
+            qt6-qtwebengine-devel qt6-qtwebchannel-devel \
+            wayland-devel wayland-protocols-devel \
+            libva-devel libjpeg-turbo-devel glm-devel \
+            mesa-libGL-devel 'pkgconfig(egl)' glew-devel freeglut-devel \
+            'pkgconfig(sdl2)' lz4-devel \
+            ffmpeg-free-devel \
+            pulseaudio-libs-devel freetype-devel dbus-devel zlib-ng-compat-devel \
+            libX11-devel libXrandr-devel libXinerama-devel \
+            libXcursor-devel libXi-devel libXxf86vm-devel
+          if ! dnf install -y --setopt=install_weak_deps=False mpv-devel; then
+            dnf install -y "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+            dnf install -y --setopt=install_weak_deps=False mpv-devel
+          fi
+
+      - name: Build RPM package
+        run: |
+          VER="${{ needs.source.outputs.version }}"
+          mkdir -p /root/rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} dist
+          cp "work/anispaper-${VER}-src.tar.gz" /root/rpmbuild/SOURCES/
+          tar -xzf "work/anispaper-${VER}-src.tar.gz" -C /root/rpmbuild/SPECS --strip-components=3 "AnisPaper-${VER}/packaging/rpm/anispaper.spec"
+          rpmbuild -bb --define "pkg_version ${VER}" /root/rpmbuild/SPECS/anispaper.spec
+          cp /root/rpmbuild/RPMS/x86_64/anispaper-*.rpm dist/
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-fedora-${{ matrix.release }}
+          path: dist/*.rpm
+
+  build-deb:
+    name: ${{ matrix.label }} (.deb)
+    needs: source
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:24.04
+            label: Ubuntu 24.04
+            suffix: ubuntu24.04
+          - image: ubuntu:26.04
+            label: Ubuntu 26.04
+            suffix: ubuntu26.04
+          - image: debian:trixie
+            label: Debian 13 (trixie)
+            suffix: debian13
+    container:
+      image: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-archive
+          path: work
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates build-essential cmake ninja-build pkg-config dpkg-dev file \
+            qt6-base-dev qt6-declarative-dev \
+            qt6-webengine-dev qt6-webchannel-dev \
+            libwayland-dev wayland-protocols \
+            libmpv-dev libva-dev libavformat-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libswresample-dev libjpeg-dev libglm-dev \
+            libglew-dev freeglut3-dev \
+            libsdl2-dev liblz4-dev libpulse-dev libfreetype-dev libdbus-1-dev \
+            zlib1g-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libxxf86vm-dev
+
+      - name: Build DEB package
+        run: |
+          VER="${{ needs.source.outputs.version }}"
+          SFX="${{ matrix.suffix }}"
+          mkdir -p /tmp/debsrc /tmp/debpkg/debian /tmp/stage dist
+          tar -xzf "work/anispaper-${VER}-src.tar.gz" -C /tmp/debsrc
+          cmake -S "/tmp/debsrc/AnisPaper-${VER}" -B /tmp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DANISPAPER_SYSTEMD_USER_DIR=lib/systemd/user \
+            -DANISPAPER_ENABLE_SCENE_ENGINE=ON \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/build -j"$(nproc)"
+          DESTDIR=/tmp/stage cmake --install /tmp/build
+          install -Dm644 "/tmp/debsrc/AnisPaper-${VER}/LICENSE" /tmp/stage/usr/share/doc/anispaper/LICENSE
+          install -Dm644 "/tmp/debsrc/AnisPaper-${VER}/THIRD_PARTY_NOTICES.md" /tmp/stage/usr/share/doc/anispaper/THIRD_PARTY_NOTICES.md
+
+          mkdir -p /tmp/stage/DEBIAN
+          cat > /tmp/debpkg/debian/control <<'EOF'
+          Source: anispaper
+          Section: utils
+          Priority: optional
+          Maintainer: NixaXI <https://github.com/NixaXI/AnisPaper>
+
+          Package: anispaper
+          Architecture: amd64
+          EOF
+          (cd /tmp/debpkg && dpkg-shlibdeps -O \
+            /tmp/stage/usr/bin/* \
+            /tmp/stage/usr/share/plasma/wallpapers/org.anispaper.frame/contents/ui/org/anispaper/frame/libanispaperframeprovider.so \
+            | sed 's/^shlibs:Depends=//') > /tmp/deps.txt
+          SHLIBS="$(tr -d '\n' < /tmp/deps.txt)"
+          SIZE_KB="$(du -sk /tmp/stage/usr | awk '{print $1}')"
+          cat > /tmp/stage/DEBIAN/control <<EOF
+          Package: anispaper
+          Version: ${VER}-1~${SFX}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: ${SIZE_KB}
+          Maintainer: NixaXI <https://github.com/NixaXI/AnisPaper>
+          Homepage: https://github.com/NixaXI/AnisPaper
+          Depends: ${SHLIBS}, python3
+          Description: Crash-isolated live wallpaper engine for KDE Plasma 6 / Wayland
+           Runs Wallpaper Engine Scene and native FFmpeg/VA-API Video wallpapers in
+           isolated child processes behind a watchdog, streaming frames straight to
+           KDE Plasma 6 via POSIX shared memory (/dev/shm) with zero SSD writes.
+          EOF
+          cat > /tmp/stage/DEBIAN/postinst <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "configure" ]; then
+            echo "AnisPaper installed. Enable the user daemon for your session:"
+            echo "  systemctl --user daemon-reload"
+            echo "  systemctl --user enable --now app-org.anispaper.ui.service"
+            echo "Then select \"AnisPaper Frame\" under Desktop and Wallpaper and run anis-paper-ui."
+          fi
+          EOF
+          chmod 755 /tmp/stage/DEBIAN/postinst
+          dpkg-deb --build --root-owner-group /tmp/stage "dist/anispaper_${VER}-1~${SFX}_amd64.deb"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-deb-${{ matrix.suffix }}
+          path: dist/*.deb
+
+  publish:
+    name: Publish GitHub Release
+    needs: [source, build-arch, build-rpm, build-deb]
+    if: always() && needs.source.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Check build completeness
+        run: |
+          echo "arch=${{ needs.build-arch.result }}"
+          echo "rpm=${{ needs.build-rpm.result }}"
+          echo "deb=${{ needs.build-deb.result }}"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.source.outputs.tag }}
+          name: AnisPaper ${{ needs.source.outputs.version }}
+          draft: true
+          fail_on_unmatched_files: false
+          files: |
+            artifacts/*
+          body: |
+            Crash-isolated live wallpaper engine for KDE Plasma 6 / Wayland (`v${{ needs.source.outputs.version }}`).
+
+            ## Highlights
+            - **Direct Steam Workshop downloads:** Subscribes and queues Wallpaper Engine Workshop items straight through your running Steam client (`steamclient.so` — no `libsteam_api.so` required, no password prompt), with a clean one-shot fallback to `steam://url/CommunityFilePage/<id>` and immediate `Subscribed` badge refresh.
+            - **Starlight UI polish:** Rebuilt layout and visual hierarchy with an ink-graphite palette and single Anis gold accent, fixed long-title overlap above the filmstrip, fixed wrapped FPS/volume meters in the dock, added wheel scrolling on the filmstrip, `/` / `Ctrl+K` quick search, higher-resolution `1280px` stage previews, and a `Cancel` button for active Workshop downloads.
+            - **RAM/VRAM efficiency & isolation:** Native FFmpeg + VA-API video engine, zero-SSD `/dev/shm` streaming (`~160 MiB` PSS dual 1080p paused, `~90 MiB` RAM / `0 MiB` Scene VRAM in Gaming Mode), per-monitor occlusion pause (KWin 6), and KDE System Monitor app grouping (`app-org.anispaper.ui.service`).
+            - **Multi-distro packages:** Native `.pkg.tar.zst` (plus `PKGBUILD`), Fedora 43/44/45 `.rpm`, and Debian 13 / Ubuntu 24.04 / 26.04 `.deb` packages built with the full Scene engine enabled, plus updated `scripts/install.sh` covering Arch, Fedora/Nobara, Debian/Ubuntu, and openSUSE.
+
+            ## Install
+            - **Arch / CachyOS / EndeavourOS:** `sudo pacman -U anispaper-*.pkg.tar.zst`
+            - **Fedora / Nobara:** `sudo dnf install ./anispaper-*.rpm`
+            - **Debian / Ubuntu / Kubuntu:** `sudo apt install ./anispaper_*.deb`
+            - **Other distros (or different Qt 6 ABI):** extract `anispaper-${{ needs.source.outputs.version }}-src.tar.gz` and run `./scripts/install.sh`
+
+            Then enable the user service:
+            ```bash
+            systemctl --user daemon-reload
+            systemctl --user enable --now app-org.anispaper.ui.service
+            ```
+            Pick **AnisPaper Frame** under *Desktop and Wallpaper*, then launch `anis-paper-ui`.
+
+            > Experimental Hyprland / `wlr-layer-shell` support is kept on the `experimental/hyprland-layer-shell` branch for real-hardware testing before merging to `main`.
+            > Credits to [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (GPL-3.0-or-later) for the Scene engine core. Requires your own Steam + Wallpaper Engine copy.
