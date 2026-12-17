@@ -130,13 +130,15 @@ jobs:
           fi
 
       - name: Build RPM package
+        shell: bash
         run: |
           VER="${{ needs.source.outputs.version }}"
-          mkdir -p /root/rpmbuild/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} dist
-          cp "work/anispaper-${VER}-src.tar.gz" /root/rpmbuild/SOURCES/
-          tar -xzf "work/anispaper-${VER}-src.tar.gz" -C /root/rpmbuild/SPECS --strip-components=3 "AnisPaper-${VER}/packaging/rpm/anispaper.spec"
-          rpmbuild -bb --define "pkg_version ${VER}" /root/rpmbuild/SPECS/anispaper.spec
-          cp /root/rpmbuild/RPMS/x86_64/anispaper-*.rpm dist/
+          TOP="/tmp/rpmbuild"
+          mkdir -p "$TOP/BUILD" "$TOP/BUILDROOT" "$TOP/RPMS" "$TOP/SOURCES" "$TOP/SPECS" "$TOP/SRPMS" dist
+          cp "work/anispaper-${VER}-src.tar.gz" "$TOP/SOURCES/"
+          tar -xzf "work/anispaper-${VER}-src.tar.gz" -C "$TOP/SPECS" --strip-components=3 "AnisPaper-${VER}/packaging/rpm/anispaper.spec"
+          rpmbuild -bb --define "_topdir $TOP" --define "pkg_version ${VER}" "$TOP/SPECS/anispaper.spec"
+          cp "$TOP/RPMS/x86_64/anispaper-"*.rpm dist/
           ls -lh dist/
 
       - uses: actions/upload-artifact@v4
