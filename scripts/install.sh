@@ -42,7 +42,7 @@ install_deps_fedora() {
     qt6-qtbase-devel qt6-qtdeclarative-devel \
     qt6-qtwebengine-devel qt6-qtwebchannel-devel \
     wayland-devel wayland-protocols-devel \
-    mpv-devel libva-devel libjpeg-turbo-devel glm-devel \
+    mpv-devel libva-devel libjpeg-turbo-devel glm-devel gmp-devel \
     mesa-libGL-devel 'pkgconfig(egl)' glew-devel freeglut-devel \
     'pkgconfig(sdl2)' lz4-devel \
     'pkgconfig(libavformat)' 'pkgconfig(libavcodec)' 'pkgconfig(libavutil)' \

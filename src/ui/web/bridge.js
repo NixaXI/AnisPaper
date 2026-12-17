@@ -62,6 +62,7 @@
     if (typeof A.renderWorkshop === "function") A.renderWorkshop();
     if (typeof A.renderProps === "function") A.renderProps();
     if (typeof A.renderStrip === "function") A.renderStrip();
+    if (typeof A.renderDisplays === "function") A.renderDisplays();
     if (!A.catalog.length) return;
     if (!A.catalog.some((x) => x.id === state.selected)) {
       // Prefer the wallpaper that is actually live on the current output so
@@ -82,8 +83,10 @@
   // The look ships two hard-coded output buttons.  Rebind them to the real
   // wl_output names instead of inventing markup the design did not specify.
   function ingestMonitors(list) {
-    const names = (list || []).map((m) => m.name).filter(Boolean);
+    const arr = Array.isArray(list) ? list : [];
+    const names = arr.map((m) => m.name).filter(Boolean);
     if (!names.length) return;
+    if (typeof A.setMonitors === "function") A.setMonitors(arr);
     const row = A.$("#outRow");
     if (row) {
       row.innerHTML = "";
@@ -118,9 +121,11 @@
   function ingestRenderers(list) {
     const rows = [];
     const parts = [];
+    const seen = new Set();
     for (const row of list || []) {
       const name = row.output;
       if (!name) continue;
+      seen.add(name);
       const item = A.catalog.find((x) => x.id === row.wallpaperId);
       state.applied[name] = row.wallpaperId || null;
       const fps = typeof row.fps === "number" ? row.fps : 0;
@@ -128,6 +133,7 @@
       rows.push({
         id: row.wallpaperId,
         title: item ? item.title : row.wallpaperId,
+        pv: item ? item.pv : null,
         output: name,
         fps: fps,
         paused: paused,
@@ -135,6 +141,11 @@
         running: row.state === "running",
       });
       parts.push(shortOut(name) + " " + (paused ? "—" : Math.round(fps)));
+    }
+    if (state.applied && typeof state.applied === "object") {
+      for (const k of Object.keys(state.applied)) {
+        if (!seen.has(k)) state.applied[k] = null;
+      }
     }
     if (typeof A.setMeasuredFps === "function") {
       A.setMeasuredFps(parts.join(" · ") || "—", rows);
@@ -160,8 +171,44 @@
   window.anisOnShine = function (out, id) {
     if (client) client.applyWallpaper(id, out);
   };
+  window.anisOnShineAll = function (id) {
+    if (!client || !id) return;
+    const names = (client.monitorNames || []).filter(Boolean);
+    if (!names.length) return;
+    const orig = state.out || client.selectedOutput || names[0];
+    for (let i = 0; i < names.length; i++) {
+      client.applyWallpaper(id, names[i]);
+    }
+    if (orig && names.includes(orig)) client.selectedOutput = orig;
+  };
   window.anisOnCurtain = function (out) {
     if (client) client.stopWallpaper(out);
+  };
+  window.anisOnStopAll = function () {
+    if (!client) return;
+    const names = (client.monitorNames || []).filter(Boolean);
+    if (!names.length) return;
+    const orig = state.out || client.selectedOutput || names[0];
+    for (let i = 0; i < names.length; i++) {
+      client.stopWallpaper(names[i]);
+    }
+    if (orig && names.includes(orig)) client.selectedOutput = orig;
+  };
+  window.anisOnSetOut = function (out) {
+    if (client && out && client.selectedOutput !== out) {
+      client.selectedOutput = out;
+    }
+  };
+  window.anisOnRefresh = function () {
+    if (client && typeof client.refreshCatalog === "function") client.refreshCatalog();
+  };
+  window.anisOnOpenExternal = function (url) {
+    if (client && url && typeof client.openExternal === "function") client.openExternal(url);
+  };
+  window.anisOnSubscribe = function (id) {
+    if (client && id && typeof client.subscribeWorkshop === "function") {
+      client.subscribeWorkshop(String(id));
+    }
   };
   window.anisOnFps = function (fps) {
     if (client) client.fpsCap = fps;
@@ -244,11 +291,17 @@
     });
     client.selectedOutputChanged.connect(function () {
       const out = client.selectedOutput;
-      if (out && out !== state.out) A.setOut(out);
+      if (out && out !== state.out) A.setOut(out, true);
     });
 
-    if (typeof client.fpsCap === "number") A.setFps(client.fpsCap);
-    if (typeof client.volumePercent === "number") A.setVol(client.volumePercent);
+    if (typeof client.fpsCap === "number") A.setFps(client.fpsCap, true);
+    if (typeof client.volumePercent === "number") A.setVol(client.volumePercent, true);
+    if (typeof A.setOnline === "function") A.setOnline(!!client.online, client.statusLine || "");
+    if (client.onlineChanged && client.onlineChanged.connect) {
+      client.onlineChanged.connect(function () {
+        if (typeof A.setOnline === "function") A.setOnline(!!client.online, client.statusLine || "");
+      });
+    }
     if (typeof A.paintGamingPref === "function") {
       A.paintGamingPref((client.gamingMode || "auto") !== "off");
     }

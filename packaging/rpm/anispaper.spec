@@ -24,6 +24,7 @@ BuildRequires:  pkgconfig(libva)
 BuildRequires:  pkgconfig(libva-drm)
 BuildRequires:  pkgconfig(libjpeg)
 BuildRequires:  glm-devel
+BuildRequires:  gmp-devel
 BuildRequires:  pkgconfig(gl)
 BuildRequires:  pkgconfig(egl)
 BuildRequires:  pkgconfig(glew)

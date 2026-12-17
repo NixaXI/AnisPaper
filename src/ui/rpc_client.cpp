@@ -715,9 +715,10 @@ void RpcClient::applySelected() {
     setToast(QStringLiteral("Elegí un wallpaper y un monitor."));
     return;
   }
+  const QString targetOut = selectedOutput_;
   setApplying(true);
   send("wallpaper.apply", {{"id", selectedId_}, {"output", selectedOutput_}},
-       [this](const QJsonValue &, const QString &error) {
+       [this, targetOut](const QJsonValue &, const QString &error) {
          setApplying(false);
          if (!error.isEmpty()) {
            // Expected, non-fatal states read as guidance instead of surfacing
@@ -737,7 +738,7 @@ void RpcClient::applySelected() {
            }
            return;
          }
-         setToast(QStringLiteral("Wallpaper aplicado en %1").arg(selectedOutput_));
+         setToast(QStringLiteral("Wallpaper aplicado en %1").arg(targetOut));
          send("monitor.list", {}, [this](const QJsonValue &result, const QString &) {
            fillMonitors(result, &monitors_, &monitorNames_);
            emit monitorsChanged();

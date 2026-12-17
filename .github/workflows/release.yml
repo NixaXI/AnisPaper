@@ -117,7 +117,7 @@ jobs:
             qt6-qtbase-devel qt6-qtdeclarative-devel \
             qt6-qtwebengine-devel qt6-qtwebchannel-devel \
             wayland-devel wayland-protocols-devel \
-            libva-devel libjpeg-turbo-devel glm-devel \
+            libva-devel libjpeg-turbo-devel glm-devel gmp-devel \
             mesa-libGL-devel 'pkgconfig(egl)' glew-devel freeglut-devel \
             'pkgconfig(sdl2)' lz4-devel \
             ffmpeg-free-devel \
@@ -293,7 +293,7 @@ jobs:
 
             ## Highlights
             - **Direct Steam Workshop downloads:** Subscribes and queues Wallpaper Engine Workshop items straight through your running Steam client (`steamclient.so` — no `libsteam_api.so` required, no password prompt), with a clean one-shot fallback to `steam://url/CommunityFilePage/<id>` and immediate `Subscribed` badge refresh.
-            - **Starlight UI polish:** Rebuilt layout and visual hierarchy with an ink-graphite palette and single Anis gold accent, fixed long-title overlap above the filmstrip, fixed wrapped FPS/volume meters in the dock, added wheel scrolling on the filmstrip, `/` / `Ctrl+K` quick search, higher-resolution `1280px` stage previews, and a `Cancel` button for active Workshop downloads.
+            - **Redesigned gallery UI & KDE-style display menu:** Full layout rework replacing the fixed hero stage + bottom dock with a clean 1:1 wallpaper gallery (titles cleanly below each preview), collapsible right inspector (preview, `Apply`, `All`, `Stop`, volume, FPS cap, and inline Wallpaper Engine properties), slim bottom *Now playing* bar, and a `Displays` popover showing your connected monitors in their real spatial layout (with live wallpaper tint, numbered badges, FPS/paused status, and fractional-scaling overlap handling). Includes `/` and `Ctrl+K` quick search, Workshop inspector previews, and a global download bar with `Cancel`.
             - **RAM/VRAM efficiency & isolation:** Native FFmpeg + VA-API video engine, zero-SSD `/dev/shm` streaming (`~160 MiB` PSS dual 1080p paused, `~90 MiB` RAM / `0 MiB` Scene VRAM in Gaming Mode), per-monitor occlusion pause (KWin 6), and KDE System Monitor app grouping (`app-org.anispaper.ui.service`).
             - **Multi-distro packages:** Native `.pkg.tar.zst` (plus `PKGBUILD`), Fedora 43/44/45 `.rpm`, and Debian 13 / Ubuntu 24.04 / 26.04 `.deb` packages built with the full Scene engine enabled, plus updated `scripts/install.sh` covering Arch, Fedora/Nobara, Debian/Ubuntu, and openSUSE.
 

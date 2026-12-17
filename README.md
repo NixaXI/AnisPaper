@@ -184,7 +184,7 @@ journalctl --user -u anispaper.service -f
 
 1. Open **AnisPaper** from the application menu, or run `anis-paper-ui`.
 2. Right-click your desktop → **Desktop and Wallpaper** → Wallpaper Type → **AnisPaper Frame**.
-3. Pick any Video or Scene wallpaper in **AnisPaper** and click **Shine**.
+3. Pick any Video or Scene wallpaper in **AnisPaper** and click **Apply**.
 
 ---
 
