@@ -25,7 +25,7 @@ refresh_manager_environment() {
   local -A manager=()
   while IFS='=' read -r key value; do
     case "$key" in
-      DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|XDG_SESSION_TYPE|XDG_SESSION_ID)
+      DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|XDG_SESSION_TYPE|XDG_SESSION_ID|XDG_CURRENT_DESKTOP|HYPRLAND_INSTANCE_SIGNATURE|SWAYSOCK)
         # show-environment shell-quotes unusual values. Never eval/source it;
         # leave those values to the scene adapter's typed D-Bus lookup.
         [[ "$value" =~ ^[a-zA-Z0-9_@./:+-]+$ ]] && manager["$key"]="$value"
@@ -49,6 +49,15 @@ refresh_manager_environment() {
         ( -z "${XAUTHORITY:-}" || ! -r "$XAUTHORITY" ) &&
         -r "${manager[XAUTHORITY]:-}" ]]; then
     export XAUTHORITY="${manager[XAUTHORITY]}"
+  fi
+  if [[ -z "${XDG_CURRENT_DESKTOP:-}" && -n "${manager[XDG_CURRENT_DESKTOP]:-}" ]]; then
+    export XDG_CURRENT_DESKTOP="${manager[XDG_CURRENT_DESKTOP]}"
+  fi
+  if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${manager[HYPRLAND_INSTANCE_SIGNATURE]:-}" ]]; then
+    export HYPRLAND_INSTANCE_SIGNATURE="${manager[HYPRLAND_INSTANCE_SIGNATURE]}"
+  fi
+  if [[ -z "${SWAYSOCK:-}" && -n "${manager[SWAYSOCK]:-}" ]]; then
+    export SWAYSOCK="${manager[SWAYSOCK]}"
   fi
 }
 

@@ -1,4 +1,6 @@
 #include "../common/wayland_monitor.h"
+#include "compositor_backend.h"
+#include "hyprland_occlusion_watcher.h"
 #include "plasma_wallpaper_activator.h"
 #include "plasma_login_manager.h"
 #include "plasma_login_wallpaper.h"
@@ -43,6 +45,7 @@
 #include <signal.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -717,12 +720,18 @@ class Daemon : public QObject {
     renderers_->setPauseOnCover(settings_.pauseOnCover);
     savedWallpapers_ = loadWallpaperState(&savedWallpaperIdentities_);
     propertyOverrides_ = loadWallpaperProperties();
+    backend_ = detectCurrentDesktopBackend(isKwinServiceRegistered());
+    qInfo().noquote() << "ANISPAPER_BACKEND presentation=" << backend_.presentationName
+                      << "compositor=" << backend_.compositorName
+                      << "hyprlandIpc=" << backend_.hasHyprlandIpc;
     registerGamingBus();
-    QTimer::singleShot(0, this, [this] { syncKwinOcclusionScript(); });
+    QTimer::singleShot(0, this, [this] { syncOcclusionWatcher(); });
     refreshAsync();
   }
 
   ~Daemon() {
+    stopLayerShellClient();
+    if (hyprlandWatcher_) hyprlandWatcher_->stop();
     unloadKwinOcclusionScript();
     // Disconnect callbacks first: a shutdown abort must not run the normal
     // disconnected lambda after the Client record has been reclaimed.
@@ -836,8 +845,127 @@ class Daemon : public QObject {
           QStringLiteral("org.kde.KWin"), bus,
           QDBusServiceWatcher::WatchForRegistration, this);
       connect(kwinWatcher_, &QDBusServiceWatcher::serviceRegistered, this,
-              [this](const QString &) { syncKwinOcclusionScript(); });
+              [this](const QString &) { syncOcclusionWatcher(); });
     }
+  }
+
+  static bool isKwinServiceRegistered() {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    return bus.isConnected() && bus.interface() &&
+           bus.interface()->isServiceRegistered(QStringLiteral("org.kde.KWin"));
+  }
+
+  static QString resolveLayerClientBinary() {
+    const QString envPath = qEnvironmentVariable("ANISPAPER_LAYER_CLIENT_BIN").trimmed();
+    if (!envPath.isEmpty()) {
+      return QFileInfo(envPath).isFile() ? envPath : QString();
+    }
+    QStringList dirs;
+    if (QCoreApplication::instance()) {
+      dirs << QCoreApplication::applicationDirPath();
+    }
+#ifdef ANISPAPER_BUILD_BIN_DIR
+    dirs << QStringLiteral(ANISPAPER_BUILD_BIN_DIR);
+#endif
+#ifdef ANISPAPER_INSTALL_BIN_DIR
+    dirs << QStringLiteral(ANISPAPER_INSTALL_BIN_DIR);
+#endif
+    dirs.removeDuplicates();
+    for (const QString &dir : dirs) {
+      if (dir.isEmpty()) continue;
+      const QString candidate = dir + QStringLiteral("/anis-paper-layer");
+      if (QFileInfo(candidate).isFile()) return candidate;
+    }
+    return {};
+  }
+
+  bool isLayerShellClientRunning() const {
+    return layerClient_ && layerClient_->state() != QProcess::NotRunning;
+  }
+
+  bool ensureLayerShellClient(QString *error = nullptr) {
+    if (backend_.presentation != PresentationBackend::LayerShell) return true;
+    if (isLayerShellClientRunning()) return true;
+
+    const QString bin = resolveLayerClientBinary();
+    if (bin.isEmpty()) {
+      if (error) {
+        *error = QStringLiteral("anis-paper-layer binary not found for wlr-layer-shell backend");
+      }
+      return false;
+    }
+
+    if (!layerClient_) {
+      layerClient_ = new QProcess(this);
+      layerClient_->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+      layerClient_->setChildProcessModifier([] {
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+      });
+      connect(layerClient_, &QProcess::finished, this,
+              [this](int exitCode, QProcess::ExitStatus exitStatus) {
+                if (shuttingDown_) return;
+                qWarning().noquote()
+                    << "ANISPAPER_LAYER client exited code=" << exitCode
+                    << "status=" << static_cast<int>(exitStatus);
+                if (backend_.presentation == PresentationBackend::LayerShell &&
+                    !savedWallpapers_.isEmpty()) {
+                  QTimer::singleShot(2000, this, [this] {
+                    if (!shuttingDown_) ensureLayerShellClient();
+                  });
+                }
+              });
+    }
+
+    layerClient_->start(bin, {});
+    if (!layerClient_->waitForStarted(3000)) {
+      if (error) {
+        *error = QStringLiteral("failed to start anis-paper-layer: ") +
+                 layerClient_->errorString();
+      }
+      return false;
+    }
+    qInfo().noquote() << "ANISPAPER_LAYER started" << bin
+                      << "pid=" << layerClient_->processId();
+    return true;
+  }
+
+  void stopLayerShellClient() {
+    shuttingDown_ = true;
+    if (!layerClient_) return;
+    QObject::disconnect(layerClient_, nullptr, this, nullptr);
+    if (layerClient_->state() != QProcess::NotRunning) {
+      layerClient_->terminate();
+      if (!layerClient_->waitForFinished(1500)) {
+        layerClient_->kill();
+        layerClient_->waitForFinished(1000);
+      }
+    }
+    delete layerClient_;
+    layerClient_ = nullptr;
+  }
+
+  void syncOcclusionWatcher() {
+    if (backend_.presentation == PresentationBackend::LayerShell) {
+      if (!settings_.pauseOnCover || !backend_.hasHyprlandIpc) {
+        if (hyprlandWatcher_) hyprlandWatcher_->stop();
+        renderers_->setCoveredOutputs({});
+        return;
+      }
+      if (!hyprlandWatcher_) {
+        hyprlandWatcher_ = new HyprlandOcclusionWatcher(this);
+        connect(hyprlandWatcher_, &HyprlandOcclusionWatcher::coveredOutputsChanged,
+                this, [this](const QStringList &outputs) {
+                  qInfo().noquote() << "ANISPAPER_HYPRLAND_OCCLUSION covered=["
+                                    << outputs.join(QLatin1Char(',')) << "]";
+                  renderers_->setCoveredOutputs(outputs);
+                });
+      }
+      hyprlandWatcher_->start();
+      qInfo().noquote() << "ANISPAPER_HYPRLAND_OCCLUSION active on"
+                        << hyprlandWatcher_->socketDir();
+      return;
+    }
+    syncKwinOcclusionScript();
   }
 
   static QString findKwinOcclusionScriptPath() {
@@ -854,6 +982,7 @@ class Daemon : public QObject {
   }
 
   void unloadKwinOcclusionScript() {
+    if (backend_.presentation != PresentationBackend::Plasma) return;
     if (!gamingBusOwned_ || graphicalSessionType() != QStringLiteral("wayland")) return;
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected() || !bus.interface() ||
@@ -1048,30 +1177,44 @@ class Daemon : public QObject {
                               settings_.defaultVolume,
                               settings_.wallpaperScaleMode};
 
-      // IMPORTANT: boot restore must follow the same Plasma activation path as
-      // wallpaper.apply. Starting only the renderer leaves Plasma's wallpaper
-      // containment/output mapping stale, which can shift/crop the Scene.
+      const bool usePlasma = backend_.presentation == PresentationBackend::Plasma;
       PlasmaActivationPlan plasmaPlan;
-      PlasmaDbusTransport plasmaTransport;
-      PlasmaWallpaperActivator plasmaActivator(&plasmaTransport);
+      std::optional<PlasmaDbusTransport> plasmaTransport;
+      std::optional<PlasmaWallpaperActivator> plasmaActivator;
+      if (usePlasma) {
+        // IMPORTANT: boot restore must follow the same Plasma activation path as
+        // wallpaper.apply. Starting only the renderer leaves Plasma's wallpaper
+        // containment/output mapping stale, which can shift/crop the Scene.
+        plasmaTransport.emplace();
+        plasmaActivator.emplace(&*plasmaTransport);
 
-      QString plasmaError;
-      if (!plasmaActivator.preflight(output, options.scaleMode,
-                                     &plasmaPlan, &plasmaError)) {
-        ++pending;
-        qWarning().noquote()
-            << "boot restore Plasma preflight failed for" << output
-            << wallpaperId << ":" << plasmaError;
-        continue;
-      }
+        QString plasmaError;
+        if (!plasmaActivator->preflight(output, options.scaleMode,
+                                        &plasmaPlan, &plasmaError)) {
+          ++pending;
+          qWarning().noquote()
+              << "boot restore Plasma preflight failed for" << output
+              << wallpaperId << ":" << plasmaError;
+          continue;
+        }
 
-      if (!PlasmaWallpaperActivator::mappingsMatchOutputs(
-              plasmaPlan.mappingsBefore, outputs, &plasmaError)) {
-        ++pending;
-        qWarning().noquote()
-            << "boot restore Plasma output mapping not ready for" << output
-            << wallpaperId << ":" << plasmaError;
-        continue;
+        if (!PlasmaWallpaperActivator::mappingsMatchOutputs(
+                plasmaPlan.mappingsBefore, outputs, &plasmaError)) {
+          ++pending;
+          qWarning().noquote()
+              << "boot restore Plasma output mapping not ready for" << output
+              << wallpaperId << ":" << plasmaError;
+          continue;
+        }
+      } else {
+        QString layerError;
+        if (!ensureLayerShellClient(&layerError)) {
+          ++pending;
+          qWarning().noquote()
+              << "boot restore layer-shell client failed for" << output
+              << wallpaperId << ":" << layerError;
+          continue;
+        }
       }
 
       QString restoreError;
@@ -1084,24 +1227,27 @@ class Daemon : public QObject {
         continue;
       }
 
-      if (!plasmaActivator.commit(plasmaPlan, &plasmaError)) {
-        // Keep the persisted assignment even though the transient renderer must
-        // be stopped. wallpaperStopped is synchronous in this process, so save
-        // the assignment again after stop().
-        renderers_->stop(output);
-        savedWallpapers_.insert(savedOutput, wallpaperId);
-        QString stateError;
-        if (!saveWallpaperState(savedWallpapers_, savedWallpaperIdentities_, &stateError)) {
-          qWarning().noquote()
-              << "could not preserve boot restore state after Plasma failure:"
-              << stateError;
-        }
+      if (plasmaActivator) {
+        QString plasmaError;
+        if (!plasmaActivator->commit(plasmaPlan, &plasmaError)) {
+          // Keep the persisted assignment even though the transient renderer must
+          // be stopped. wallpaperStopped is synchronous in this process, so save
+          // the assignment again after stop().
+          renderers_->stop(output);
+          savedWallpapers_.insert(savedOutput, wallpaperId);
+          QString stateError;
+          if (!saveWallpaperState(savedWallpapers_, savedWallpaperIdentities_, &stateError)) {
+            qWarning().noquote()
+                << "could not preserve boot restore state after Plasma failure:"
+                << stateError;
+          }
 
-        ++pending;
-        qWarning().noquote()
-            << "boot restore Plasma commit failed for" << output
-            << wallpaperId << ":" << plasmaError;
-        continue;
+          ++pending;
+          qWarning().noquote()
+              << "boot restore Plasma commit failed for" << output
+              << wallpaperId << ":" << plasmaError;
+          continue;
+        }
       }
 
       if (output != savedOutput) {
@@ -1301,6 +1447,10 @@ class Daemon : public QObject {
                                     {"active", renderStatus.value("gamingActive")}}},
             {"occlusion", QJsonObject{{"enabled", renderStatus.value("pauseOnCover")},
                                        {"coveredOutputs", renderStatus.value("coveredOutputs")}}},
+            {"backend", QJsonObject{{"presentation", backend_.presentationName},
+                                     {"compositor", backend_.compositorName},
+                                     {"layerClientRunning", isLayerShellClientRunning()},
+                                     {"hyprlandIpc", backend_.hasHyprlandIpc}}},
             {"watchdog", renderStatus.value("watchdog")},
             {"socket", QJsonObject{{"path", socketPath()},
                                     {"connections", clients_.size()}}}};
@@ -1534,7 +1684,7 @@ class Daemon : public QObject {
       renderers_->setGamingMode(settings_.gamingMode);
       renderers_->setGamingBlacklist(settings_.gamingBlacklist);
       renderers_->setPauseOnCover(settings_.pauseOnCover);
-      if (coverChanged) syncKwinOcclusionScript();
+      if (coverChanged) syncOcclusionWatcher();
       renderers_->setPlaybackOptions(qBound(1, settings_.fpsCap, 60),
                                      settings_.defaultVolume);
       reply(asJson(settings_));
@@ -1566,10 +1716,11 @@ class Daemon : public QObject {
       const QJsonArray sessionOutputs = listSessionOutputs();
       const QString connectedOutput = PlasmaWallpaperActivator::connectedOutputIdentity(
           output, sessionOutputs);
+      const bool usePlasma = backend_.presentation == PresentationBackend::Plasma;
       PlasmaActivationPlan plasmaPlan;
       std::optional<PlasmaDbusTransport> plasmaTransport;
       std::optional<PlasmaWallpaperActivator> plasmaActivator;
-      if (!connectedOutput.isEmpty()) {
+      if (usePlasma && !connectedOutput.isEmpty()) {
         plasmaTransport.emplace();
         plasmaActivator.emplace(&*plasmaTransport);
         QString plasmaError;
@@ -1581,6 +1732,12 @@ class Daemon : public QObject {
         if (!PlasmaWallpaperActivator::mappingsMatchOutputs(
                 plasmaPlan.mappingsBefore, sessionOutputs, &plasmaError)) {
           fail(-32003, QStringLiteral("Plasma activation mapping unavailable: %1").arg(plasmaError));
+          return;
+        }
+      } else if (!usePlasma) {
+        QString layerError;
+        if (!ensureLayerShellClient(&layerError)) {
+          fail(-32003, layerError);
           return;
         }
       }
@@ -2003,8 +2160,12 @@ class Daemon : public QObject {
   Watcher watcher_;
   QThreadPool pool_;
   RendererManager *renderers_ = nullptr;
+  DesktopBackendInfo backend_;
   GamingDbusAdaptor *gamingAdaptor_ = nullptr;
   QDBusServiceWatcher *kwinWatcher_ = nullptr;
+  HyprlandOcclusionWatcher *hyprlandWatcher_ = nullptr;
+  QProcess *layerClient_ = nullptr;
+  bool shuttingDown_ = false;
   bool gamingBusOwned_ = false;
   QHash<QString, QProcess *> steamInstalls_;
   bool scanning_ = false;

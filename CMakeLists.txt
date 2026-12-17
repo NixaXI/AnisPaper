@@ -14,6 +14,9 @@ set(PROBE_PROTOCOL ${CMAKE_CURRENT_SOURCE_DIR}/src/probe/protocols/wlr-layer-she
 set(PROBE_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
 set(PROBE_PROTOCOL_HEADER ${PROBE_GENERATED_DIR}/wlr-layer-shell-unstable-v1-client-protocol.h)
 set(PROBE_PROTOCOL_CODE ${PROBE_GENERATED_DIR}/wlr-layer-shell-unstable-v1-protocol.c)
+set(VIEWPORTER_PROTOCOL ${CMAKE_CURRENT_SOURCE_DIR}/src/probe/protocols/viewporter.xml)
+set(VIEWPORTER_PROTOCOL_HEADER ${PROBE_GENERATED_DIR}/viewporter-client-protocol.h)
+set(VIEWPORTER_PROTOCOL_CODE ${PROBE_GENERATED_DIR}/viewporter-protocol.c)
 set(OUTPUT_ORDER_PROTOCOL ${CMAKE_CURRENT_SOURCE_DIR}/src/daemon/protocols/kde-output-order-v1.xml)
 set(OUTPUT_ORDER_HEADER ${PROBE_GENERATED_DIR}/kde-output-order-v1-client-protocol.h)
 set(OUTPUT_ORDER_CODE ${PROBE_GENERATED_DIR}/kde-output-order-v1-protocol.c)
@@ -24,6 +27,14 @@ add_custom_command(
     COMMAND ${WAYLAND_SCANNER} client-header ${PROBE_PROTOCOL} ${PROBE_PROTOCOL_HEADER}
     COMMAND ${WAYLAND_SCANNER} private-code ${PROBE_PROTOCOL} ${PROBE_PROTOCOL_CODE}
     DEPENDS ${PROBE_PROTOCOL}
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT ${VIEWPORTER_PROTOCOL_HEADER} ${VIEWPORTER_PROTOCOL_CODE}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${PROBE_GENERATED_DIR}
+    COMMAND ${WAYLAND_SCANNER} client-header ${VIEWPORTER_PROTOCOL} ${VIEWPORTER_PROTOCOL_HEADER}
+    COMMAND ${WAYLAND_SCANNER} private-code ${VIEWPORTER_PROTOCOL} ${VIEWPORTER_PROTOCOL_CODE}
+    DEPENDS ${VIEWPORTER_PROTOCOL}
     VERBATIM
 )
 add_custom_command(
@@ -46,6 +57,23 @@ target_compile_features(anispaper-layer-shell-probe PRIVATE cxx_std_20)
 target_include_directories(anispaper-layer-shell-probe PRIVATE ${PROBE_GENERATED_DIR})
 target_link_libraries(anispaper-layer-shell-probe PRIVATE PkgConfig::WAYLAND_CLIENT)
 target_compile_options(anispaper-layer-shell-probe PRIVATE -Wall -Wextra -Wpedantic)
+
+# Zero-Qt wlr-layer-shell background presenter for Hyprland, Sway, Niri, River,
+# Labwc, and Wayfire.  Reads frames straight from /dev/shm/anispaper-<OUTPUT>.
+add_executable(anis-paper-layer
+    src/layer_shell/main.cpp
+    src/probe/protocols/xdg-popup-stub.c
+    ${PROBE_PROTOCOL_CODE}
+    ${PROBE_PROTOCOL_HEADER}
+    ${VIEWPORTER_PROTOCOL_CODE}
+    ${VIEWPORTER_PROTOCOL_HEADER}
+)
+set_source_files_properties(${VIEWPORTER_PROTOCOL_CODE} PROPERTIES GENERATED TRUE)
+target_compile_features(anis-paper-layer PRIVATE cxx_std_20)
+target_include_directories(anis-paper-layer PRIVATE ${PROBE_GENERATED_DIR})
+target_link_libraries(anis-paper-layer PRIVATE PkgConfig::WAYLAND_CLIENT)
+target_compile_options(anis-paper-layer PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(anis-paper-layer PROPERTIES AUTOMOC OFF AUTORCC OFF)
 
 find_package(Threads REQUIRED)
 find_package(Qt6 6.2 REQUIRED COMPONENTS Core Network Gui Widgets WebEngineCore WebEngineWidgets WebChannel Quick Qml QuickControls2 DBus)
@@ -147,6 +175,10 @@ target_compile_options(anis-paper-web-engine PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(anis-paperd
     src/daemon/main.cpp
+    src/daemon/compositor_backend.h
+    src/daemon/compositor_backend.cpp
+    src/daemon/hyprland_occlusion_watcher.h
+    src/daemon/hyprland_occlusion_watcher.cpp
     src/daemon/plasma_login_manager.h
     src/daemon/plasma_login_manager.cpp
     src/daemon/plasma_login_wallpaper.h
@@ -203,7 +235,7 @@ target_compile_features(anispaper-plasma-output-map PRIVATE cxx_std_20)
 target_include_directories(anispaper-plasma-output-map PRIVATE ${PROBE_GENERATED_DIR})
 target_link_libraries(anispaper-plasma-output-map PRIVATE Qt6::Core Qt6::Gui Qt6::DBus PkgConfig::WAYLAND_CLIENT PkgConfig::XRANDR PkgConfig::X11)
 target_compile_options(anispaper-plasma-output-map PRIVATE -Wall -Wextra -Wpedantic)
-add_dependencies(anis-paperd anispaper-plasma-output-map anis-paper-video-engine anis-paper-web-engine)
+add_dependencies(anis-paperd anispaper-plasma-output-map anis-paper-video-engine anis-paper-web-engine anis-paper-layer)
 
 add_executable(anis-paper-ui
     src/ui/main.cpp
@@ -253,7 +285,7 @@ set_target_properties(anispaperframeprovider PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${ANISPAPER_FRAME_QML_BUILD_DIR}
 )
 
-install(TARGETS anis-paperd anis-paper-video-engine anis-paper-web-engine anispaper-plasma-output-map anis-paper-ui RUNTIME DESTINATION bin)
+install(TARGETS anis-paperd anis-paper-video-engine anis-paper-web-engine anis-paper-layer anispaper-plasma-output-map anis-paper-ui RUNTIME DESTINATION bin)
 install(FILES packaging/applications/org.anispaper.ui.desktop DESTINATION share/applications)
 install(FILES packaging/plasma/AnisStarlight.colors DESTINATION share/color-schemes)
 if(ANISPAPER_ENABLE_SCENE_ENGINE)
@@ -496,4 +528,67 @@ if(BUILD_TESTING)
     endif()
   endif()
   add_test(NAME video_engine_memory COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/video_engine_memory_test.py $<TARGET_FILE:anis-paperd> $<TARGET_FILE:anis-paper-video-engine>)
+
+  add_executable(anispaper-hyprland-backend-test
+      tests/hyprland_backend_test.cpp
+      src/daemon/compositor_backend.h
+      src/daemon/compositor_backend.cpp
+      src/daemon/hyprland_occlusion_watcher.h
+      src/daemon/hyprland_occlusion_watcher.cpp
+      src/common/wayland_monitor.h
+      src/common/wayland_monitor.cpp)
+  target_compile_features(anispaper-hyprland-backend-test PRIVATE cxx_std_20)
+  target_link_libraries(anispaper-hyprland-backend-test PRIVATE
+      Qt6::Core Qt6::Network PkgConfig::WAYLAND_CLIENT PkgConfig::XRANDR PkgConfig::X11)
+  target_compile_options(anispaper-hyprland-backend-test PRIVATE -Wall -Wextra -Wpedantic)
+  if(ANISPAPER_ELF_LOADER)
+    add_test(NAME hyprland_backend
+        COMMAND ${ANISPAPER_ELF_LOADER} $<TARGET_FILE:anispaper-hyprland-backend-test>)
+  else()
+    add_test(NAME hyprland_backend
+        COMMAND $<TARGET_FILE:anispaper-hyprland-backend-test>)
+  endif()
+
+  pkg_check_modules(WAYLAND_SERVER QUIET IMPORTED_TARGET wayland-server)
+  if(WAYLAND_SERVER_FOUND)
+    set(PROBE_SERVER_HEADER ${PROBE_GENERATED_DIR}/wlr-layer-shell-unstable-v1-server-protocol.h)
+    set(VIEWPORTER_SERVER_HEADER ${PROBE_GENERATED_DIR}/viewporter-server-protocol.h)
+    add_custom_command(
+        OUTPUT ${PROBE_SERVER_HEADER}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${PROBE_GENERATED_DIR}
+        COMMAND ${WAYLAND_SCANNER} server-header ${PROBE_PROTOCOL} ${PROBE_SERVER_HEADER}
+        DEPENDS ${PROBE_PROTOCOL}
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT ${VIEWPORTER_SERVER_HEADER}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${PROBE_GENERATED_DIR}
+        COMMAND ${WAYLAND_SCANNER} server-header ${VIEWPORTER_PROTOCOL} ${VIEWPORTER_SERVER_HEADER}
+        DEPENDS ${VIEWPORTER_PROTOCOL}
+        VERBATIM
+    )
+    add_executable(anispaper-layer-shell-e2e-test
+        tests/layer_shell_e2e_test.cpp
+        src/probe/protocols/xdg-popup-stub.c
+        ${PROBE_PROTOCOL_CODE}
+        ${PROBE_SERVER_HEADER}
+        ${VIEWPORTER_PROTOCOL_CODE}
+        ${VIEWPORTER_SERVER_HEADER})
+    target_compile_features(anispaper-layer-shell-e2e-test PRIVATE cxx_std_20)
+    target_include_directories(anispaper-layer-shell-e2e-test PRIVATE ${PROBE_GENERATED_DIR})
+    target_link_libraries(anispaper-layer-shell-e2e-test PRIVATE PkgConfig::WAYLAND_SERVER)
+    target_compile_options(anispaper-layer-shell-e2e-test PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(anispaper-layer-shell-e2e-test PROPERTIES AUTOMOC OFF AUTORCC OFF)
+    add_dependencies(anispaper-layer-shell-e2e-test anis-paper-layer)
+    if(ANISPAPER_ELF_LOADER)
+      add_test(NAME layer_shell_e2e
+          COMMAND ${ANISPAPER_ELF_LOADER} $<TARGET_FILE:anispaper-layer-shell-e2e-test>
+                  $<TARGET_FILE:anis-paper-layer> ${ANISPAPER_ELF_LOADER})
+    else()
+      add_test(NAME layer_shell_e2e
+          COMMAND $<TARGET_FILE:anispaper-layer-shell-e2e-test>
+                  $<TARGET_FILE:anis-paper-layer>)
+    endif()
+    set_tests_properties(layer_shell_e2e PROPERTIES TIMEOUT 30)
+  endif()
 endif()
